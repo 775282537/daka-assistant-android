@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'local.codex.attendanceschedule'
+    compileSdk 29
+    buildToolsVersion '34.0.0'
+
+    defaultConfig {
+        applicationId 'local.codex.attendanceschedule'
+        minSdk 29
+        targetSdk 29
+        versionCode 23
+        versionName '1.22'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+}
+
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'com.vaadin.external.google:android-json:0.0.20131108.vaadin1'
+}

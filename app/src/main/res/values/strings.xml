@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">打卡小助手</string>
+    <string name="attendance_navigation_description">定时打开钉钉打卡页，10 秒后截图，只向微信 2 的「我自己的微信」发送图片。</string>
+</resources>
