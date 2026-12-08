@@ -210,9 +210,8 @@ final class ScheduleController {
         SharedPreferences prefs = state(context);
         long now = System.currentTimeMillis();
         long due = now + (navigate ? NAVIGATION_TEST_DELAY_MS : TEST_DELAY_MS);
-        long next = prefs.getLong(DUE, 0);
         long testWindow = navigate ? NAVIGATION_TEST_DELAY_MS + AttendanceEvidence.OBSERVATION_TIMEOUT_MS : 90_000;
-        if (isTimely(prefs.getLong(PENDING, 0)) || (next > 0 && Math.abs(next - now) < testWindow)) {
+        if (testOverlapsSchedule(prefs, now, testWindow)) {
             prefs.edit().putString(TEST_STATUS, "正式任务接近触发时间，请稍后再测试。").apply();
             return 0;
         }
@@ -223,6 +222,21 @@ final class ScheduleController {
         prefs.edit().remove(TEST_DUE).remove(TEST_NAVIGATE)
                 .putString(TEST_STATUS, "系统未能设置测试闹钟。").commit();
         return 0;
+    }
+
+    static synchronized boolean prepareFullFlowTest(Context context) {
+        long testWindow = AttendanceEvidence.OBSERVATION_TIMEOUT_MS + WeChatImageSender.LIMIT_MS;
+        if (AttendanceEvidence.isBusy() || WeChatImageSender.isBusy()
+                || testOverlapsSchedule(state(context), System.currentTimeMillis(), testWindow)) {
+            return false;
+        }
+        cancelTest(context);
+        return true;
+    }
+
+    private static boolean testOverlapsSchedule(SharedPreferences prefs, long now, long testWindow) {
+        long next = prefs.getLong(DUE, 0);
+        return isTimely(prefs.getLong(PENDING, 0)) || (next > 0 && Math.abs(next - now) < testWindow);
     }
 
     static synchronized void cancelTest(Context context) {

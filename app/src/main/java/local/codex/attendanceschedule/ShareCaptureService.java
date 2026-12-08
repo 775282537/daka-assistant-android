@@ -76,7 +76,7 @@ public final class ShareCaptureService extends Service {
         startForeground(NOTIFICATION_ID, new Notification.Builder(this, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_menu_camera)
                 .setContentTitle("微信自动发送已授权")
-                .setContentText("仅在发送考勤截图时读取微信分享界面")
+                .setContentText("在内存中核对钉钉截图和微信分享界面")
                 .setContentIntent(ScheduleController.statusIntent(this))
                 .setOngoing(true)
                 .build());

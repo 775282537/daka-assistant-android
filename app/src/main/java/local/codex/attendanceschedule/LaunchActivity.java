@@ -3,6 +3,7 @@ package local.codex.attendanceschedule;
 import android.app.Activity;
 import android.app.KeyguardManager;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
@@ -93,57 +94,61 @@ public final class LaunchActivity extends Activity {
                 return;
             }
 
-            Intent open = getPackageManager().getLaunchIntentForPackage(DINGTALK);
-            if (open == null) {
-                ScheduleController.launchResult(this, test, "未找到钉钉的启动入口。");
-                message.setText("未找到钉钉的启动入口。");
-                return;
-            }
-            openDingTalk(open);
+            String failure = openDingTalk(this, due, test);
+            if (failure == null) finish();
+            else message.setText(failure);
         }, 300);
     }
 
-    private void openDingTalk(Intent launcher) {
-        boolean navigating = AttendanceNavigationService.begin(this, test);
+    static String openDingTalk(Activity activity, long due, boolean test) {
+        Intent launcher = activity.getPackageManager().getLaunchIntentForPackage(DINGTALK);
+        if (launcher == null) {
+            return recordLaunchFailure(activity, test, "未找到钉钉的启动入口。");
+        }
+        boolean navigating = AttendanceNavigationService.begin(activity, test);
         if (test && !navigating) {
-            String unavailable = "考勤导航服务未连接，请检查无障碍开关。";
-            ScheduleController.launchResult(this, true, unavailable);
-            message.setText(unavailable);
-            return;
+            return recordLaunchFailure(activity, true, "考勤导航服务未连接，请检查无障碍开关。");
         }
-        if (startTarget(dingTalkLink(ATTENDANCE))) {
-            AttendanceEvidence.startObservation(this, due, test);
+        if (openAttendanceLink(activity)) {
+            if (navigating) AttendanceEvidence.startObservation(activity, due, test);
             AttendanceNavigationService.observeDirectEntry();
-            ScheduleController.launchResult(this, test, "已请求打开钉钉考勤页，等待页面加载。");
-            finish();
-            return;
+            ScheduleController.launchResult(activity, test, navigating
+                    ? "已请求打开钉钉考勤页，准备重新进入。" : "已打开钉钉。请开启考勤导航以完成截图。");
+            return null;
         }
-        boolean requestedWorkbench = startTarget(dingTalkLink(WORKBENCH));
-        if (!requestedWorkbench && !startTarget(launcher)) {
+        boolean requestedWorkbench = startTarget(activity, dingTalkLink(WORKBENCH));
+        if (!requestedWorkbench && !startTarget(activity, launcher)) {
             AttendanceNavigationService.cancel();
-            ScheduleController.launchResult(this, test, "系统未能打开钉钉。");
-            message.setText("系统未能打开钉钉。");
-            return;
+            return recordLaunchFailure(activity, test, "系统未能打开钉钉。");
         }
-        if (navigating) AttendanceEvidence.startObservation(this, due, test);
+        if (navigating) AttendanceEvidence.startObservation(activity, due, test);
         Log.i(ScheduleController.TAG, requestedWorkbench
                 ? "requested DingTalk Workbench link" : "requested DingTalk launcher activity");
-        ScheduleController.launchResult(this, test, navigating
+        ScheduleController.launchResult(activity, test, navigating
                 ? "已请求打开钉钉，正在寻找考勤入口。"
                 : "已请求打开钉钉。请开启考勤导航，再自动进入考勤页面。");
-        finish();
+        return null;
     }
 
-    private Intent dingTalkLink(Uri uri) {
+    private static String recordLaunchFailure(Activity activity, boolean test, String failure) {
+        ScheduleController.launchResult(activity, test, failure);
+        return failure;
+    }
+
+    private static Intent dingTalkLink(Uri uri) {
         return new Intent(Intent.ACTION_VIEW, uri)
                 .addCategory(Intent.CATEGORY_BROWSABLE)
                 .setPackage(DINGTALK)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
     }
 
-    private boolean startTarget(Intent target) {
+    static boolean openAttendanceLink(Context context) {
+        return startTarget(context, dingTalkLink(ATTENDANCE));
+    }
+
+    private static boolean startTarget(Context context, Intent target) {
         try {
-            startActivity(target);
+            context.startActivity(target);
             return true;
         } catch (ActivityNotFoundException | SecurityException error) {
             Log.w(ScheduleController.TAG, "DingTalk intent unavailable", error);

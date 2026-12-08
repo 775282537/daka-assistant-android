@@ -17,7 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 
 final class WeChatImageSender {
-    private static final long LIMIT_MS = 65_000;
+    static final long LIMIT_MS = 65_000;
     private static final long SETTLE_MS = 1800;
     private static final int CHECKS_PER_SCREEN = 3;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
@@ -30,6 +30,10 @@ final class WeChatImageSender {
     private final PowerManager.WakeLock screen;
     private WeChatShareScreen.Stage stage = WeChatShareScreen.Stage.CLONE;
     private int attempts;
+
+    static boolean isBusy() {
+        return active != null;
+    }
 
     @SuppressWarnings("deprecation")
     private WeChatImageSender(AccessibilityService service, Uri image, boolean proof) throws IOException {

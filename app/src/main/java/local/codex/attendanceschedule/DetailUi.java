@@ -205,6 +205,7 @@ final class DetailUi {
         window.addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
         window.setDimAmount(.34f);
         window.setGravity(Gravity.BOTTOM);
+        if (context instanceof MainActivity) ((MainActivity) context).trackSheet(dialog);
         dialog.show();
         window.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT);
     }

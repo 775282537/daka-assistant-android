@@ -11,8 +11,8 @@ android {
         applicationId 'local.codex.attendanceschedule'
         minSdk 29
         targetSdk 29
-        versionCode 23
-        versionName '1.22'
+        versionCode 28
+        versionName '1.27'
     }
 
     compileOptions {

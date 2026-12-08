@@ -2,6 +2,7 @@ package local.codex.attendanceschedule;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.media.projection.MediaProjectionManager;
@@ -9,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -33,15 +35,23 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     private ScheduleHome home;
     private ScheduleEditor editor;
     private ScheduleSettings settings;
+    private AppLock appLock;
+    private boolean appLocked;
+    private boolean lockSettingsOpen;
+    private DetailUi.Page screenshotPage;
+    private Dialog sheet;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         ScheduleController.createChannel(this);
         RefreshJob.ensureScheduled(this);
+        appLock = new AppLock(getSharedPreferences("app_lock", MODE_PRIVATE));
         home = new ScheduleHome(this, this::openSettings, this::toggleSchedule,
                 () -> openEditor(null), this::setAutoSend);
-        if (savedInstanceState != null && savedInstanceState.containsKey(EDITOR_DRAFT)) {
+        if (appLock.isEnabled()) {
+            showLockScreen();
+        } else if (savedInstanceState != null && savedInstanceState.containsKey(EDITOR_DRAFT)) {
             openEditor(savedInstanceState.getIntArray(EDITOR_DRAFT));
         } else if (savedInstanceState != null && savedInstanceState.getBoolean(SETTINGS_OPEN)) {
             openSettings();
@@ -69,12 +79,15 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     @Override
     protected void onPause() {
         main.removeCallbacks(update);
+        if (appLock.isEnabled()) showLockScreen();
+        else if (lockSettingsOpen) openSettings();
         super.onPause();
     }
 
     @Override
     public void onBackPressed() {
-        if (editor != null || settings != null) showHome();
+        if (lockSettingsOpen || screenshotPage != null) openSettings();
+        else if (editor != null || settings != null) showHome();
         else super.onBackPressed();
     }
 
@@ -111,9 +124,15 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     }
 
     private void showHome() {
+        home.animate().cancel();
+        home.setAlpha(1f);
+        appLocked = false;
+        lockSettingsOpen = false;
+        screenshotPage = null;
         editor = null;
         settings = null;
         setContentView(home);
+        setSecureWindow(appLock.isEnabled());
         render();
     }
 
@@ -123,8 +142,80 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     }
 
     private void openSettings() {
-        settings = new ScheduleSettings(this, this::showHome, this);
+        lockSettingsOpen = false;
+        screenshotPage = null;
+        settings = new ScheduleSettings(this, this::showHome, appLock, this);
         setContentView(settings.page);
+        setSecureWindow(appLock.isEnabled());
+    }
+
+    void trackSheet(Dialog dialog) {
+        if (sheet != null) sheet.dismiss();
+        sheet = dialog;
+        dialog.setOnDismissListener(dismissed -> {
+            if (sheet == dialog) sheet = null;
+        });
+    }
+
+    private void showLockScreen() {
+        if (sheet != null) sheet.dismiss();
+        setSecureWindow(true);
+        appLocked = true;
+        lockSettingsOpen = false;
+        screenshotPage = null;
+        editor = null;
+        settings = null;
+        setContentView(new AppLockView(this, appLock, "应用已锁定", true, this::unlockToHome, null));
+    }
+
+    private void unlockToHome() {
+        showHome();
+        home.setAlpha(.86f);
+        home.animate().alpha(1f).setDuration(140).start();
+    }
+
+    private void setSecureWindow(boolean secure) {
+        if (secure) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
+    }
+
+    @Override
+    public void setAppLock(boolean enabled) {
+        render();
+        if (enabled == appLock.isEnabled()) return;
+        if (enabled) {
+            openPinSetup("设置密码");
+        } else {
+            verifyCurrentPin("关闭应用锁", () -> {
+                if (appLock.disable()) {
+                    openSettings();
+                    message("应用锁已关闭");
+                } else {
+                    openSettings();
+                    message("无法关闭应用锁，请重试。");
+                }
+            });
+        }
+    }
+
+    @Override
+    public void changeAppPin() {
+        if (appLock.isEnabled()) verifyCurrentPin("修改密码", () -> openPinSetup("修改密码"));
+    }
+
+    private void verifyCurrentPin(String title, Runnable onVerified) {
+        openLockSettings(new AppLockView(this, appLock, title, false, onVerified, this::openSettings));
+    }
+
+    private void openPinSetup(String title) {
+        openLockSettings(AppLockView.passwordPage(this, title, this::openSettings, appLock::savePin));
+    }
+
+    private void openLockSettings(android.view.View page) {
+        settings = null;
+        lockSettingsOpen = true;
+        setSecureWindow(true);
+        setContentView(page);
     }
 
     @Override
@@ -189,7 +280,16 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
 
     @Override
     public void attendanceTest() {
-        if (!ScheduleController.notificationsReady(this)) {
+        showAttendanceTest(false);
+    }
+
+    @Override
+    public void fullFlowTest() {
+        showAttendanceTest(true);
+    }
+
+    private void showAttendanceTest(boolean immediate) {
+        if (!immediate && !ScheduleController.notificationsReady(this)) {
             message("请先开启闹钟通知和横幅");
             return;
         }
@@ -202,6 +302,10 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
             return;
         }
         boolean autoSend = AttendanceEvidence.isAutoSendEnabled(this);
+        if (immediate && !autoSend) {
+            message("请先开启首页的微信截图开关，完整流程会发送一张测试截图。");
+            return;
+        }
         if (autoSend && !ShareCaptureService.isReady()) {
             shareAccess();
             return;
@@ -210,12 +314,22 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
         LinearLayout steps = DetailUi.card(this);
         steps.setBackground(DetailUi.shape(this, ScheduleHome.BACKGROUND, 15, DetailUi.LINE));
         content.addView(steps);
-        testStep(steps, "打开钉钉", "25 秒后");
-        testStep(steps, "保存原始截图", "进入打卡页后 10 秒");
+        testStep(steps, "重新打开考勤页", immediate ? "立即开始" : "25 秒后开始");
+        testStep(steps, "保存原始截图", "进入打卡页后 " + AttendanceEvidence.PAGE_SETTLE_SECONDS + " 秒");
         if (autoSend) testStep(steps, "通过微信 2 发送", "我自己的微信");
         TextView note = DetailUi.text(this, "测试时，钉钉可能触发极速打卡。", 14, DetailUi.MUTED, false);
         DetailUi.add(content, note, 15);
-        DetailUi.sheet(this, "测试打开考勤页", content, "取消", "开始测试", () -> startTest(true));
+        DetailUi.sheet(this, immediate ? "完整流程测试" : "测试打开考勤页", content, "取消", "开始测试",
+                immediate ? this::startFullFlowTest : () -> startTest(true));
+    }
+
+    private void startFullFlowTest() {
+        if (!ScheduleController.prepareFullFlowTest(this)) {
+            message("已有任务正在运行或即将触发，请稍后再试。");
+            return;
+        }
+        String failure = LaunchActivity.openDingTalk(this, System.currentTimeMillis(), true);
+        if (failure != null) message(failure);
     }
 
     private void testStep(LinearLayout group, String label, String value) {
@@ -236,7 +350,7 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
             return;
         }
         DetailUi.confirm(this, "授权微信自动发送",
-                "允许屏幕捕获后，工具会在内存中核对微信分享界面。相册只保存钉钉原图。手机重启后需要重新授权。",
+                "允许屏幕捕获后，工具会在内存中核对钉钉截图和微信分享界面。手机重启后需要重新授权。",
                 "取消", "继续", () -> requestShareCapture(SHARE_CAPTURE_REQUEST));
     }
 
@@ -257,8 +371,24 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
             requestScreenshotAccess();
             return;
         }
+        if (appLock.isEnabled()) {
+            showSafeScreenshotTest();
+            return;
+        }
         showHome();
         home.postOnAnimation(() -> AttendanceNavigationService.requestScreenshotTest(this));
+    }
+
+    private void showSafeScreenshotTest() {
+        settings = null;
+        DetailUi.Page page = new DetailUi.Page(this, "系统截屏测试", this::openSettings);
+        screenshotPage = page;
+        DetailUi.add(page.content, DetailUi.text(this, "这张测试图用于检查系统截屏。", 16, DetailUi.INK, false), 20);
+        setContentView(page);
+        setSecureWindow(false);
+        page.postDelayed(() -> {
+            if (screenshotPage == page) AttendanceNavigationService.requestScreenshotTest(this);
+        }, 250);
     }
 
     private void requestScreenshotAccess() {
@@ -305,6 +435,7 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     }
 
     private void render() {
+        if (appLocked || lockSettingsOpen || screenshotPage != null) return;
         if (settings != null) settings.render();
         else if (editor == null) home.render();
     }

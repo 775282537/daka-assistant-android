@@ -23,6 +23,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
     private static final String WORKBENCH = "工作台";
     private static final String ENTRY = "考勤打卡";
     private static final String H5_TAB_LABEL = PACKAGE + ":id/h5_tabbaritem_txticon";
+    private static final String H5_CLOSE = PACKAGE + ":id/close_layout";
     private static final Set<String> OTHER_TABS = new HashSet<>();
     private static final Set<String> ATTENDANCE_MARKERS = new HashSet<>();
     private static final long LIMIT_MS = 32_000;
@@ -48,6 +49,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
     private boolean requestedWorkbench;
     private boolean requestedEntry;
     private boolean requestedAttendanceTab;
+    private AttendancePageReload reload;
 
     static boolean isEnabled(Context context) {
         AccessibilityManager manager = context.getSystemService(AccessibilityManager.class);
@@ -66,6 +68,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
         if (connected == null || !isEnabled(context)) return false;
         connected.clear();
         connected.testSession = test;
+        connected.reload = new AttendancePageReload();
         connected.deadline = SystemClock.elapsedRealtime() + LIMIT_MS;
         connected.main.post(connected.poll);
         return true;
@@ -81,9 +84,9 @@ public final class AttendanceNavigationService extends AccessibilityService {
         }
     }
 
-    static AttendanceNavigationService activeAttendancePage() {
+    static AttendanceNavigationService activeAttendancePage(int windowId) {
         AttendanceNavigationService service = connected;
-        return service != null && service.isAttendanceTabActive() ? service : null;
+        return service != null && service.isAttendanceTabActive(windowId) ? service : null;
     }
 
     static void requestScreenshotTest(Context context) {
@@ -122,8 +125,9 @@ public final class AttendanceNavigationService extends AccessibilityService {
         if (deadline == 0) return;
         long now = SystemClock.elapsedRealtime();
         if (now >= deadline) {
-            end(directEntry || requestedEntry ? "已请求打开考勤入口，未确认进入考勤页。"
-                    : "考勤导航超时，未找到可确认的考勤入口。");
+            if (reload.waitingForClose()) end("未确认旧考勤页已退出，本次没有截图。");
+            else end(directEntry || requestedEntry ? "已请求打开考勤入口，未确认进入考勤页。"
+                        : "考勤导航超时，未找到可确认的考勤入口。");
             return;
         }
         if (!testSession && !ScheduleController.isEnabled(this)) {
@@ -139,6 +143,9 @@ public final class AttendanceNavigationService extends AccessibilityService {
                 try (Screen screen = new Screen(root)) {
                     if (SystemClock.elapsedRealtime() < deadline) delay = navigate(screen);
                 }
+            } else if (root != null && TextUtils.equals(getPackageName(), root.getPackageName())
+                    && reload.next(root.getWindowId(), false, true) == AttendancePageReload.Step.OPEN) {
+                delay = reopenAttendancePage();
             } else if (root != null && lastForeground != 0 && now - lastForeground > TRANSITION_MS) {
                 end("钉钉已离开前台，考勤导航已停止。");
             }
@@ -149,20 +156,29 @@ public final class AttendanceNavigationService extends AccessibilityService {
     }
 
     private long navigate(Screen screen) {
-        if (screen.otherTabs.size() < 2 && screen.attendanceTabs.size() == 3) {
-            if (screen.attendanceTabSelected) {
-                reachedAttendancePage();
-            } else if (!requestedAttendanceTab && screen.attendanceMainTab.clickUnique()) {
-                requestedAttendanceTab = true;
-                ScheduleController.launchResult(this, testSession, "已请求切换到钉钉考勤的「打卡」标签。");
-                return TRANSITION_MS;
-            }
-            return POLL_MS;
+        boolean attendance = screen.hasAttendanceTabs() || screen.confirmedAttendancePage();
+        boolean mainPage = screen.closeControls == 0 && screen.otherTabs.size() >= 2;
+        AttendancePageReload.Step step = reload.next(screen.windowId, attendance, mainPage);
+        switch (step) {
+            case CLOSE:
+                if (screen.clickAttendanceClose()) {
+                    reload.closeIssued(screen.windowId);
+                    ScheduleController.launchResult(this, testSession, "已请求关闭旧考勤页。");
+                    return TRANSITION_MS;
+                }
+                return POLL_MS;
+            case OPEN:
+                return reopenAttendancePage();
+            case LIMIT:
+                end("旧考勤页仍叠在前台，已停止重新打开。");
+                return POLL_MS;
+            case WAIT:
+                if (attendance || reload.waitingForClose()) return POLL_MS;
+                break;
+            case READY:
+                return confirmFreshPage(screen);
         }
-        if (screen.confirmedAttendancePage()) {
-            reachedAttendancePage();
-            return POLL_MS;
-        }
+
         if (requestedEntry || screen.otherTabs.size() < 2 || screen.workbenchTabs.count != 1) {
             return POLL_MS;
         }
@@ -181,16 +197,47 @@ public final class AttendanceNavigationService extends AccessibilityService {
         return POLL_MS;
     }
 
-    private void reachedAttendancePage() {
-        AttendanceEvidence.onAttendancePage(this);
-        end("已进入钉钉考勤的「打卡」页，请在钉钉查看打卡结果。");
+    private long reopenAttendancePage() {
+        if (!LaunchActivity.openAttendanceLink(this)) {
+            end("旧考勤页已退出，但系统未能重新打开考勤页。");
+            return POLL_MS;
+        }
+        reload.openIssued();
+        directEntry = true;
+        requestedWorkbench = false;
+        requestedEntry = false;
+        requestedAttendanceTab = false;
+        ScheduleController.launchResult(this, testSession, "旧考勤页已退出，正在重新打开考勤页。");
+        return TRANSITION_MS;
     }
 
-    boolean isAttendanceTabActive() {
+    private long confirmFreshPage(Screen screen) {
+        if (screen.hasAttendanceTabs()) {
+            if (screen.attendanceTabSelected) {
+                reachedAttendancePage(screen.windowId);
+            } else if (!requestedAttendanceTab && screen.attendanceMainTab.clickUnique()) {
+                requestedAttendanceTab = true;
+                ScheduleController.launchResult(this, testSession, "已请求切换到钉钉考勤的「打卡」标签。");
+                return TRANSITION_MS;
+            }
+            return POLL_MS;
+        }
+        if (screen.confirmedAttendancePage()) {
+            reachedAttendancePage(screen.windowId);
+        }
+        return POLL_MS;
+    }
+
+    private void reachedAttendancePage(int windowId) {
+        AttendanceEvidence.onAttendancePage(this, windowId);
+        end("已重新进入钉钉考勤的「打卡」页。");
+    }
+
+    private boolean isAttendanceTabActive(int windowId) {
         AccessibilityNodeInfo root = getRootInActiveWindow();
         if (root == null) return false;
         try {
-            if (!TextUtils.equals(PACKAGE, root.getPackageName())) return false;
+            if (root.getWindowId() != windowId || !TextUtils.equals(PACKAGE, root.getPackageName())) return false;
             try (Screen screen = new Screen(root)) {
                 return screen.confirmedAttendancePage();
             }
@@ -214,6 +261,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
         requestedWorkbench = false;
         requestedEntry = false;
         requestedAttendanceTab = false;
+        reload = null;
         main.removeCallbacks(poll);
     }
 
@@ -232,17 +280,25 @@ public final class AttendanceNavigationService extends AccessibilityService {
         final Targets workbenchTabs = new Targets();
         final Targets attendanceEntries = new Targets();
         final Targets attendanceMainTab = new Targets();
+        final int windowId;
+        private AccessibilityNodeInfo closeButton;
+        private int closeControls;
         boolean hasWorkbenchHeader;
         boolean hasAttendanceHeader;
         boolean hasAttendanceMarker;
         boolean attendanceTabSelected;
 
         boolean confirmedAttendancePage() {
-            return otherTabs.size() < 2 && (attendanceTabs.size() == 3
+            return otherTabs.size() < 2 && (hasAttendanceTabs()
                     ? attendanceTabSelected : hasAttendanceHeader && hasAttendanceMarker);
         }
 
+        boolean hasAttendanceTabs() {
+            return otherTabs.size() < 2 && attendanceTabs.size() == 3;
+        }
+
         Screen(AccessibilityNodeInfo root) {
+            windowId = root.getWindowId();
             root.getBoundsInScreen(window);
             if (window.isEmpty()) return;
 
@@ -280,6 +336,13 @@ public final class AttendanceNavigationService extends AccessibilityService {
             if (bounds.isEmpty() || !Rect.intersects(window, bounds)) return;
 
             double position = (bounds.exactCenterY() - window.top) / window.height();
+            if (H5_CLOSE.equals(node.getViewIdResourceName())) {
+                closeControls++;
+                if (closeButton == null && position <= .17 && bounds.exactCenterX() > window.left + .8 * window.width()
+                        && hasLabel(node, "关闭") && node.isClickable() && node.isEnabled()) {
+                    closeButton = AccessibilityNodeInfo.obtain(node);
+                }
+            }
             boolean workbench = hasLabel(node, WORKBENCH);
             boolean entry = hasLabel(node, ENTRY);
             if (position <= .17) {
@@ -302,8 +365,17 @@ public final class AttendanceNavigationService extends AccessibilityService {
                     || ATTENDANCE_MARKERS.contains(normalized(node.getContentDescription()));
         }
 
+        boolean clickAttendanceClose() {
+            return closeControls == 1 && closeButton != null && closeButton.refresh()
+                    && closeButton.isEnabled() && closeButton.isVisibleToUser() && closeButton.isClickable()
+                    && closeButton.getWindowId() == windowId && TextUtils.equals(PACKAGE, closeButton.getPackageName())
+                    && H5_CLOSE.equals(closeButton.getViewIdResourceName()) && hasLabel(closeButton, "关闭")
+                    && closeButton.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+        }
+
         @Override
         public void close() {
+            if (closeButton != null) closeButton.recycle();
             workbenchTabs.close();
             attendanceEntries.close();
             attendanceMainTab.close();

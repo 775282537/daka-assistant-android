@@ -90,7 +90,7 @@ final class ScheduleHome extends ScrollView {
         scheduleDot = dot(heroHeader, HERO_GREEN);
         scheduleState = label("", 13, Color.WHITE, true);
         addSpaced(heroHeader, scheduleState, 6);
-        scheduleSwitch = createSwitch("定时开关");
+        scheduleSwitch = createSwitch(context, "定时开关");
         scheduleSwitch.setOnCheckedChangeListener((button, checked) -> {
             if (!renderingSwitches) toggle.run();
         });
@@ -138,7 +138,7 @@ final class ScheduleHome extends ScrollView {
         shareHeader.addView(shareTitle, weight());
         shareState = label("", 14, GREEN, true);
         addSpaced(shareHeader, shareState, 7);
-        shareSwitch = createSwitch("微信截图自动发送");
+        shareSwitch = createSwitch(context, "微信截图自动发送");
         shareSwitch.setOnCheckedChangeListener((button, checked) -> {
             if (!renderingSwitches) toggleShare.accept(checked);
         });
@@ -153,30 +153,31 @@ final class ScheduleHome extends ScrollView {
         place(wechat, shareResult, 7);
     }
 
-    private Switch createSwitch(String description) {
-        Switch control = new Switch(getContext());
+    static Switch createSwitch(Context context, String description) {
+        Switch control = new Switch(context);
         control.setContentDescription(description);
         control.setShowText(false);
         control.setSplitTrack(false);
-        control.setSwitchMinWidth(dp(44));
-        control.setMinHeight(dp(44));
-        control.setPadding(dp(5), 0, 0, 0);
+        control.setSwitchMinWidth(DetailUi.dp(context, 44));
+        control.setMinHeight(DetailUi.dp(context, 44));
+        control.setPadding(DetailUi.dp(context, 5), 0, 0, 0);
         control.setThumbTintList(null);
         control.setTrackTintList(null);
-        GradientDrawable thumb = shape(Color.WHITE, 11, 0x1a141d2e);
-        thumb.setSize(dp(21), dp(21));
+        GradientDrawable thumb = DetailUi.shape(context, Color.WHITE, 11, 0x1a141d2e);
+        thumb.setSize(DetailUi.dp(context, 21), DetailUi.dp(context, 21));
         control.setThumbDrawable(thumb);
         StateListDrawable tracks = new StateListDrawable();
-        tracks.addState(new int[]{android.R.attr.state_checked}, switchTrack(TRACK_ON));
-        tracks.addState(new int[0], switchTrack(TRACK_OFF));
+        tracks.addState(new int[]{android.R.attr.state_checked}, switchTrack(context, TRACK_ON));
+        tracks.addState(new int[0], switchTrack(context, TRACK_OFF));
         control.setTrackDrawable(tracks);
         return control;
     }
 
-    private InsetDrawable switchTrack(int color) {
-        GradientDrawable track = shape(color, 14, 0);
-        track.setSize(dp(44), dp(18));
-        return new InsetDrawable(track, 0, dp(2), 0, dp(2));
+    private static InsetDrawable switchTrack(Context context, int color) {
+        GradientDrawable track = DetailUi.shape(context, color, 14, 0);
+        track.setSize(DetailUi.dp(context, 44), DetailUi.dp(context, 18));
+        int inset = DetailUi.dp(context, 2);
+        return new InsetDrawable(track, 0, inset, 0, inset);
     }
 
     void render() {

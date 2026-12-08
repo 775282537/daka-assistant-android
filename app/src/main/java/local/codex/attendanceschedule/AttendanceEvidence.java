@@ -9,6 +9,8 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
@@ -17,11 +19,14 @@ import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.util.Log;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.time.Instant;
 import java.time.format.DateTimeFormatter;
 
 final class AttendanceEvidence {
-    static final long OBSERVATION_TIMEOUT_MS = 70_000;
+    static final long OBSERVATION_TIMEOUT_MS = 95_000;
+    static final int PAGE_SETTLE_SECONDS = 15;
     private static final Uri IMAGES = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
     private static final String SCREENSHOTS = "Pictures/Screenshots/";
     private static final String PREFS = "attendance-image-share";
@@ -33,8 +38,9 @@ final class AttendanceEvidence {
     private static final String SCHEDULE_UPDATED = "schedule_updated_at";
     private static final String AUTO_SEND = "auto_send";
     private static final long WAIT_MS = 6500;
-    private static final long PAGE_SETTLE_MS = 10_000;
-    private static final long PAGE_POLL_MS = 500;
+    private static final long RETRY_DELAY_MS = 5000;
+    private static final int MAX_ATTEMPTS = 3;
+    private static final String BLANK_PAGE = "截图内容空白或页面仍在加载。";
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
     private static final String DINGTALK = "com.alibaba.android.rimet";
     private static final DateTimeFormatter TIME_LABEL =
@@ -43,13 +49,15 @@ final class AttendanceEvidence {
     private static Run run;
 
     private interface CaptureResult {
-        void completed(Uri image, String error);
+        void completed(Uri image, String error, boolean retryable);
     }
 
     private static final class Run {
         final boolean test;
         final PowerManager.WakeLock screen;
         boolean pageReady;
+        int windowId;
+        int attempts;
 
         @SuppressWarnings("deprecation")
         Run(Context context, boolean test) {
@@ -61,6 +69,10 @@ final class AttendanceEvidence {
     }
 
     private AttendanceEvidence() {}
+
+    static boolean isBusy() {
+        return run != null || capturing;
+    }
 
     static boolean canRead(Context context) {
         return context.checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -74,28 +86,19 @@ final class AttendanceEvidence {
         run = current;
         String time = TIME_LABEL.format(Instant.ofEpochMilli(due));
         update(app, !test, time + " 正在打开钉钉打卡页。", null);
-        MAIN.postDelayed(() -> awaitAttendancePage(current), PAGE_POLL_MS);
         MAIN.postDelayed(() -> {
             if (run == current) finish(app, current, time + " 考勤核验超时。", null);
         }, OBSERVATION_TIMEOUT_MS);
     }
 
-    private static void awaitAttendancePage(Run current) {
-        if (run != current || current.pageReady) return;
-        AttendanceNavigationService service = AttendanceNavigationService.activeAttendancePage();
-        if (service != null) {
-            onAttendancePage(service);
-        } else {
-            MAIN.postDelayed(() -> awaitAttendancePage(current), PAGE_POLL_MS);
-        }
-    }
-
-    static void onAttendancePage(AttendanceNavigationService service) {
+    static void onAttendancePage(AttendanceNavigationService service, int windowId) {
         Run current = run;
         if (current == null || current.pageReady) return;
         current.pageReady = true;
-        update(service, !current.test, "已进入钉钉「打卡」页，10 秒后截图。", null);
-        MAIN.postDelayed(() -> captureAttendancePage(service.getApplicationContext(), current), PAGE_SETTLE_MS);
+        current.windowId = windowId;
+        update(service, !current.test, "已重新进入钉钉「打卡」页，" + PAGE_SETTLE_SECONDS + " 秒后截图。", null);
+        MAIN.postDelayed(() -> captureAttendancePage(service.getApplicationContext(), current),
+                PAGE_SETTLE_SECONDS * 1000L);
     }
 
     static void navigationFailed(Context context, String status) {
@@ -105,19 +108,55 @@ final class AttendanceEvidence {
 
     private static void captureAttendancePage(Context context, Run current) {
         if (run != current) return;
+        AttendanceNavigationService service = serviceForCapture(context, current);
+        if (service == null) return;
+        current.attempts++;
+        if (!isAutoSendEnabled(service) || !ShareCaptureService.isReady()) {
+            saveAttendanceScreenshot(context, current);
+            return;
+        }
+
+        // Check the page in memory first so a loading screen normally stays out of the album.
+        ShareCaptureService.capture(frame -> {
+            boolean blank = false;
+            if (frame != null) {
+                try {
+                    blank = run == current && !hasPageContent(frame);
+                } finally {
+                    frame.recycle();
+                }
+            }
+            if (run != current) return;
+            if (blank) retryCapture(context, current, BLANK_PAGE);
+            else saveAttendanceScreenshot(context, current);
+        });
+    }
+
+    private static AttendanceNavigationService serviceForCapture(Context context, Run current) {
         if (!current.test && !ScheduleController.isEnabled(context)) {
             finish(context, current, "定时已暂停，本次考勤核验已停止。", null);
-            return;
+            return null;
         }
-        AttendanceNavigationService service = AttendanceNavigationService.activeAttendancePage();
+        AttendanceNavigationService service = AttendanceNavigationService.activeAttendancePage(current.windowId);
         if (service == null) {
             finish(context, current, "截屏时未确认钉钉「打卡」页在前台。", null);
-            return;
         }
-        capture(service, DINGTALK, (image, error) -> {
+        return service;
+    }
+
+    private static void saveAttendanceScreenshot(Context context, Run current) {
+        AttendanceNavigationService service = serviceForCapture(context, current);
+        if (service == null) return;
+        capture(service, DINGTALK, (image, error, retryable) -> {
             if (run != current) return;
             if (image == null) {
-                finish(service, current, error, null);
+                if (retryable) retryCapture(context, current, error);
+                else finish(service, current, error, null);
+                return;
+            }
+            String imageError = checkScreenshot(service, image);
+            if (imageError != null) {
+                retryCapture(context, current, imageError);
                 return;
             }
             if (!isAutoSendEnabled(service)) {
@@ -131,6 +170,44 @@ final class AttendanceEvidence {
         });
     }
 
+    private static String checkScreenshot(Context context, Uri image) {
+        BitmapFactory.Options options = new BitmapFactory.Options();
+        options.inSampleSize = 2;
+        try (InputStream input = context.getContentResolver().openInputStream(image)) {
+            Bitmap screenshot = BitmapFactory.decodeStream(input, null, options);
+            if (screenshot == null) return "无法读取本次截图。";
+            try {
+                return hasPageContent(screenshot) ? null : BLANK_PAGE;
+            } finally {
+                screenshot.recycle();
+            }
+        } catch (IOException | RuntimeException failure) {
+            return "无法读取本次截图。";
+        }
+    }
+
+    private static boolean hasPageContent(Bitmap screen) {
+        int width = AttendanceImageQuality.THUMB_WIDTH;
+        int height = AttendanceImageQuality.THUMB_HEIGHT;
+        Bitmap thumbnail = Bitmap.createScaledBitmap(screen, width, height, true);
+        try {
+            int[] pixels = new int[width * height];
+            thumbnail.getPixels(pixels, 0, width, 0, 0, width, height);
+            return AttendanceImageQuality.hasContent(pixels);
+        } finally {
+            if (thumbnail != screen) thumbnail.recycle();
+        }
+    }
+
+    private static void retryCapture(Context context, Run current, String reason) {
+        if (current.attempts >= MAX_ATTEMPTS) {
+            finish(context, current, "已重试两次。" + reason + "本次截图发送已停止。", null);
+            return;
+        }
+        update(context, !current.test, reason + "5 秒后重试（第 " + current.attempts + " 次）。", null);
+        MAIN.postDelayed(() -> captureAttendancePage(context, current), RETRY_DELAY_MS);
+    }
+
     private static void finish(Context context, Run current, String status, Uri image) {
         if (run != current) return;
         run = null;
@@ -139,29 +216,29 @@ final class AttendanceEvidence {
     }
 
     static void testCapture(AccessibilityService service) {
-        capture(service, null, (image, error) -> update(service, false, image != null
+        capture(service, null, (image, error, retryable) -> update(service, false, image != null
                 ? "已取得本次测试截图，可以打开微信分享预览。" : error, image));
     }
 
     private static void capture(AccessibilityService service, String source, CaptureResult result) {
         if (capturing) {
-            result.completed(null, "已有截图任务正在进行。");
+            result.completed(null, "已有截图任务正在进行。", false);
             return;
         }
         if (!canRead(service)) {
-            result.completed(null, "请先允许读取系统截屏。");
+            result.completed(null, "请先允许读取系统截屏。", false);
             return;
         }
         long before;
         try {
             before = latestId(service);
         } catch (SecurityException | IllegalArgumentException error) {
-            result.completed(null, "无法读取系统截屏目录。");
+            result.completed(null, "无法读取系统截屏目录。", false);
             return;
         }
         long capturedAfter = System.currentTimeMillis() / 1000;
         if (!service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT)) {
-            result.completed(null, "系统拒绝截屏请求。");
+            result.completed(null, "系统拒绝截屏请求。", true);
             return;
         }
         capturing = true;
@@ -202,11 +279,11 @@ final class AttendanceEvidence {
                 }
             } catch (SecurityException | IllegalArgumentException failure) {
                 capturing = false;
-                result.completed(null, "读取本次系统截屏失败。");
+                result.completed(null, "读取本次系统截屏失败。", false);
                 return;
             }
             capturing = false;
-            result.completed(image, error);
+            result.completed(image, error, image == null);
         }, 400);
     }
 

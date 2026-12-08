@@ -5,14 +5,18 @@ import android.graphics.Color;
 import android.view.View;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.Switch;
 import android.widget.TextView;
 
 final class ScheduleSettings {
     interface Actions {
+        void setAppLock(boolean enabled);
+        void changeAppPin();
         void syncCalendar();
         void navigation();
         void shareAccess();
         void notifications();
+        void fullFlowTest();
         void attendanceTest();
         void wakeTest();
         void screenshotTest();
@@ -22,6 +26,9 @@ final class ScheduleSettings {
 
     final DetailUi.Page page;
     private final Context context;
+    private final AppLock appLock;
+    private final Switch lockSwitch;
+    private final Setting changePin;
     private final TextView calendar;
     private final Setting sync;
     private final Setting navigation;
@@ -31,11 +38,21 @@ final class ScheduleSettings {
     private final Setting proofShare;
     private final Setting resetEvening;
 
-    ScheduleSettings(Context context, Runnable back, Actions actions) {
+    ScheduleSettings(Context context, Runnable back, AppLock appLock, Actions actions) {
         this.context = context;
+        this.appLock = appLock;
         page = new DetailUi.Page(context, "设置", back);
 
-        LinearLayout dates = section("班休日历", 0);
+        LinearLayout lock = section("应用锁", 0);
+        Setting toggle = new Setting(lock, "开启应用锁", null);
+        lockSwitch = ScheduleHome.createSwitch(context, "应用锁");
+        lockSwitch.setOnClickListener(view -> actions.setAppLock(lockSwitch.isChecked()));
+        toggle.row.addView(lockSwitch);
+        changePin = new Setting(lock, "修改密码", actions::changeAppPin);
+        TextView lockHint = DetailUi.text(context, "开启后，进入应用需解锁。", 13, DetailUi.MUTED, false);
+        DetailUi.add(page.content, lockHint, 8);
+
+        LinearLayout dates = section("班休日历", 22);
         calendar = DetailUi.text(context, "", 14, DetailUi.MUTED, false);
         DetailUi.inset(calendar, 15, 13);
         dates.addView(calendar);
@@ -47,6 +64,7 @@ final class ScheduleSettings {
         new Setting(access, "通知设置", actions::notifications);
 
         LinearLayout tools = section("测试工具", 22);
+        new Setting(tools, "完整流程测试", actions::fullFlowTest);
         new Setting(tools, "测试打开考勤页", actions::attendanceTest);
         new Setting(tools, "测试息屏启动", actions::wakeTest);
         new Setting(tools, "测试系统截屏", actions::screenshotTest);
@@ -61,6 +79,9 @@ final class ScheduleSettings {
     }
 
     void render() {
+        boolean lockEnabled = appLock.isEnabled();
+        lockSwitch.setChecked(lockEnabled);
+        changePin.container.setVisibility(lockEnabled ? View.VISIBLE : View.GONE);
         boolean fetching = RefreshJob.isFetching();
         DetailUi.update(calendar, WorkdayCalendar.status(context));
         sync.state(fetching ? "同步中" : "", false);
