@@ -3,6 +3,9 @@ package local.codex.attendanceschedule;
 import android.accessibilityservice.AccessibilityService;
 import android.accessibilityservice.AccessibilityServiceInfo;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.pm.ServiceInfo;
 import android.graphics.Rect;
 import android.os.Handler;
@@ -50,6 +53,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
     private boolean requestedEntry;
     private boolean requestedAttendanceTab;
     private AttendancePageReload reload;
+    private String launcherPackage;
 
     static boolean isEnabled(Context context) {
         AccessibilityManager manager = context.getSystemService(AccessibilityManager.class);
@@ -69,6 +73,12 @@ public final class AttendanceNavigationService extends AccessibilityService {
         connected.clear();
         connected.testSession = test;
         connected.reload = new AttendancePageReload();
+        ResolveInfo launcher = context.getPackageManager().resolveActivity(
+                new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME),
+                PackageManager.MATCH_DEFAULT_ONLY);
+        if (launcher != null && launcher.activityInfo != null && !"android".equals(launcher.activityInfo.packageName)) {
+            connected.launcherPackage = launcher.activityInfo.packageName;
+        }
         connected.deadline = SystemClock.elapsedRealtime() + LIMIT_MS;
         connected.main.post(connected.poll);
         return true;
@@ -102,6 +112,11 @@ public final class AttendanceNavigationService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         connected = this;
+        restoreShareCapture();
+    }
+
+    static void restoreShareCapture() {
+        if (connected != null) ShareCaptureRecoveryActivity.request(connected);
     }
 
     @Override
@@ -143,8 +158,8 @@ public final class AttendanceNavigationService extends AccessibilityService {
                 try (Screen screen = new Screen(root)) {
                     if (SystemClock.elapsedRealtime() < deadline) delay = navigate(screen);
                 }
-            } else if (root != null && TextUtils.equals(getPackageName(), root.getPackageName())
-                    && reload.next(root.getWindowId(), false, true) == AttendancePageReload.Step.OPEN) {
+            } else if (root != null && reload.shouldReopenFrom(
+                    root.getWindowId(), root.getPackageName(), getPackageName(), launcherPackage)) {
                 delay = reopenAttendancePage();
             } else if (root != null && lastForeground != 0 && now - lastForeground > TRANSITION_MS) {
                 end("钉钉已离开前台，考勤导航已停止。");
@@ -262,6 +277,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
         requestedEntry = false;
         requestedAttendanceTab = false;
         reload = null;
+        launcherPackage = null;
         main.removeCallbacks(poll);
     }
 

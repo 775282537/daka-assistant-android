@@ -19,6 +19,14 @@ final class AttendancePageReload {
         return waitingForClose() && confirmedOutside ? Step.OPEN : Step.WAIT;
     }
 
+    boolean shouldReopenFrom(int windowId, CharSequence foregroundPackage,
+                             String assistantPackage, String launcherPackage) {
+        if (!waitingForClose() || foregroundPackage == null) return false;
+        String foreground = foregroundPackage.toString();
+        boolean knownReturnSurface = foreground.equals(assistantPackage) || foreground.equals(launcherPackage);
+        return next(windowId, false, knownReturnSurface) == Step.OPEN;
+    }
+
     void closeIssued(int windowId) {
         touched.add(windowId);
     }

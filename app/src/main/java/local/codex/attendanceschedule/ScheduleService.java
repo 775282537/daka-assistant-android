@@ -58,6 +58,7 @@ public final class ScheduleService extends Service {
             ScheduleController.reschedule(this);
             RefreshJob.ensureScheduled(this);
         }
+        AttendanceNavigationService.restoreShareCapture();
         Log.i(ScheduleController.TAG, intent == null ? "background service restored" : "background service started");
         return START_STICKY;
     }

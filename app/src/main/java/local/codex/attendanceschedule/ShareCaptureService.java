@@ -1,6 +1,7 @@
 package local.codex.attendanceschedule;
 
 import android.app.Activity;
+import android.app.AppOpsManager;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -18,6 +19,8 @@ import android.media.projection.MediaProjectionManager;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.Build;
+import android.os.Process;
 import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.WindowManager;
@@ -55,6 +58,17 @@ public final class ShareCaptureService extends Service {
 
     static boolean isReady() {
         return current != null;
+    }
+
+    static boolean hasPersistentGrant(Context context) {
+        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q) return false;
+        try {
+            return context.getSystemService(AppOpsManager.class).unsafeCheckOpNoThrow(
+                    "android:project_media", Process.myUid(), context.getPackageName())
+                    == AppOpsManager.MODE_ALLOWED;
+        } catch (IllegalArgumentException | SecurityException error) {
+            return false;
+        }
     }
 
     static void authorize(Context context, Intent consent) {

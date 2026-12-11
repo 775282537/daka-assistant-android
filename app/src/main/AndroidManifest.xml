@@ -22,6 +22,11 @@
         <activity android:name=".LaunchActivity"
             android:exported="false"
             android:excludeFromRecents="true" />
+        <activity android:name=".ShareCaptureRecoveryActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
         <receiver android:name=".AlarmReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
