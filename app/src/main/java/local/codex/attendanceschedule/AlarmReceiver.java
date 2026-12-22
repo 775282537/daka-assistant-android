@@ -18,16 +18,39 @@ public final class AlarmReceiver extends BroadcastReceiver {
         if (Intent.ACTION_BOOT_COMPLETED.equals(action) || Intent.ACTION_TIME_CHANGED.equals(action)
                 || Intent.ACTION_TIMEZONE_CHANGED.equals(action) || Intent.ACTION_MY_PACKAGE_REPLACED.equals(action)) {
             Log.i(ScheduleController.TAG, "restoring schedule from " + action);
+            RunLog.write(context, "系统", "恢复定时计划 · " + action.substring(action.lastIndexOf('.') + 1));
             ScheduleController.restoreSchedule(context);
+            ScheduleController.restorePresentation(context);
             RefreshJob.ensureScheduled(context);
             ScheduleService.update(context);
             return;
         }
-        if (!ScheduleController.ACTION_ALARM.equals(action)) return;
-
-        boolean test = intent.getBooleanExtra(ScheduleController.EXTRA_TEST, false);
         long due = intent.getLongExtra(ScheduleController.EXTRA_DUE, 0);
-        if (!ScheduleController.receiveAlarm(context, test, due)) return;
+        long now = System.currentTimeMillis();
+        boolean test = intent.getBooleanExtra(ScheduleController.EXTRA_TEST, false);
+        if (HealthCheck.PRE.equals(action)) {
+            if (due == ScheduleController.nextScheduled(context) && now >= Reliability.preflight(due) && now < due)
+                HealthCheck.inspect(context, true);
+            return;
+        }
+        if (HealthCheck.EXPIRED.equals(action)) {
+            ScheduleController.expirePresentation(context);
+            return;
+        }
+        if (HealthCheck.PRESENT.equals(action)) {
+            if (!ScheduleController.mayPresent(context, false, due)) {
+                ScheduleController.expirePresentation(context);
+                return;
+            }
+            RunLog.step(context, false, "任务尚未启动，再次请求唤醒。");
+        } else {
+            boolean backup = HealthCheck.BACKUP.equals(action);
+            if (backup) {
+                if (now < Reliability.backup(due) || due != ScheduleController.nextScheduled(context)) return;
+                RunLog.step(context, false, "主闹钟未送达，检查备用任务。");
+            } else if (!ScheduleController.ACTION_ALARM.equals(action)) return;
+            if (!ScheduleController.receiveAlarm(context, test, due)) return;
+        }
         if (!ScheduleController.notificationsReady(context)) {
             ScheduleController.presentationFailed(context, test, due, "闹钟已触发，请允许本工具发送通知及显示横幅。");
             return;

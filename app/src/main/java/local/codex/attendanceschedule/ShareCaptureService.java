@@ -108,6 +108,7 @@ public final class ShareCaptureService extends Service {
             } else {
                 projection.registerCallback(projectionEnded, main);
                 current = this;
+                WeChatImageSender.recover(this);
                 Log.i(ScheduleController.TAG, "WeChat in-memory screen capture authorized");
             }
         } catch (IllegalStateException | SecurityException error) {

@@ -78,11 +78,43 @@ final class ScheduleController {
         } else {
             cancelAlarm(context, false);
             cancelNotification(context, false);
+            HealthCheck.plan(context, 0);
+            WeChatImageSender.cancel(context);
+            AttendanceEvidence.clearCapture(context);
         }
     }
 
     static long nextScheduled(Context context) {
         return state(context).getLong(DUE, 0);
+    }
+
+    static java.util.TreeMap<String,Integer> skips(Context context) {
+        java.util.TreeMap<String,Integer> entries = new java.util.TreeMap<>();
+        for (java.util.Map.Entry<String,?> item : context.getSharedPreferences("skip-dates", 0).getAll().entrySet()) {
+            if (item.getValue() instanceof Integer) entries.put(item.getKey(), (Integer) item.getValue());
+        }
+        return entries;
+    }
+
+    static synchronized boolean skipDates(Context context, LocalDate start, LocalDate end, int mask, boolean add) {
+        LocalDate today = LocalDate.now(ZONE);
+        if (start.isBefore(today) || end.isBefore(start) || end.isAfter(today.plusDays(365))) return false;
+        java.util.TreeMap<String,Integer> entries = skips(context);
+        Planner.mark(entries, start, end, mask, add);
+        SharedPreferences.Editor edit = context.getSharedPreferences("skip-dates", 0).edit().clear();
+        entries.forEach(edit::putInt);
+        if (!edit.commit()) return false;
+        long pending = state(context).getLong(PENDING, 0);
+        if (pending > 0 && Planner.skip(entries, ScheduleTimes.day(pending, ZONE), !isEveningSlot(context,pending))) {
+            state(context).edit().remove(PENDING).commit();
+            HealthCheck.endPresentation(context);
+            cancelNotification(context, false);
+            TaskBook.result(context, TaskBook.id(context, pending, false), "SKIP", "临时跳过");
+        }
+        reschedule(context);
+        RunLog.write(context, "计划", (add ? "跳过 " : "取消跳过 ") + start + " 至 " + end
+                + (mask == 1 ? " 上班" : mask == 2 ? " 下班" : " 全天"));
+        return true;
     }
 
     static boolean isEveningSlot(Context context, long due) {
@@ -172,6 +204,7 @@ final class ScheduleController {
         SharedPreferences prefs = state(context);
         if (!isEnabled(context)) {
             cancelAlarm(context, false);
+            HealthCheck.plan(context, 0);
             return;
         }
 
@@ -179,28 +212,42 @@ final class ScheduleController {
         WorkdayCalendar calendar = WorkdayCalendar.load(context);
         long previous = prefs.getLong(DUE, 0);
         // A refresh may arrive while AlarmManager is delivering the due broadcast.
-        if (keepDueAlarm && isTimely(previous) && productionAllowed(prefs, calendar, previous)) return;
+        if (isTimely(previous) && productionAllowed(context, prefs, calendar, previous)) {
+            if (!keepDueAlarm) {
+                arm(context, false, previous);
+                HealthCheck.plan(context, previous);
+            }
+            return;
+        }
 
         ScheduleWindow morningWindow = window(prefs, true);
         ScheduleWindow eveningWindow = window(prefs, false);
         long morningSeed = dailySeed(prefs, true);
         long eveningSeed = dailySeed(prefs, false);
+        java.util.Map<String,Integer> exceptions = skips(context);
         long morning = ScheduleTimes.next(now, date -> morningWindow.minute(date, morningSeed),
-                calendar::isWorkday, ZONE, prefs.getLong(LAST_MORNING, 0));
+                d -> calendar.isWorkday(d) && !Planner.skip(exceptions,d,true), ZONE, prefs.getLong(LAST_MORNING, 0));
         long evening = ScheduleTimes.next(now, date -> eveningWindow.minute(date, eveningSeed),
-                calendar::isWorkday, ZONE, prefs.getLong(LAST_EVENING, 0));
+                d -> calendar.isWorkday(d) && !Planner.skip(exceptions,d,false), ZONE, prefs.getLong(LAST_EVENING, 0));
         long next = morning == 0 ? evening : evening == 0 ? morning : Math.min(morning, evening);
         SharedPreferences.Editor plan = prefs.edit().putLong(DUE, next);
         if (previous > 0 && now - previous >= DELIVERY_WINDOW_MS) {
             plan.putString(STATUS, DISPLAY_TIME.format(Instant.ofEpochMilli(previous))
                     + " 的定时未在有效时间内送达。");
-            Log.w(TAG, "missed scheduled alarm due=" + previous);
+            String missed = DISPLAY_TIME.format(Instant.ofEpochMilli(previous)) + " 未在有效时间内触发，已跳过。";
+            TaskBook.failure(context, previous, missed);
+            RunLog.step(context, false, missed);
+            RunLog.alert(context, missed);
         }
         if (!plan.commit()) return;
+        HealthCheck.plan(context, next);
         if (next == 0) {
             cancelAlarm(context, false);
         } else if (!arm(context, false, next)) {
-            prefs.edit().remove(DUE).putString(STATUS, "系统未能设置定时闹钟。").commit();
+            String error = "主闹钟设置失败，保留备用任务。";
+            prefs.edit().putString(STATUS, error).commit();
+            RunLog.step(context, false, error);
+            RunLog.alert(context, error);
         }
     }
 
@@ -210,8 +257,8 @@ final class ScheduleController {
         SharedPreferences prefs = state(context);
         long now = System.currentTimeMillis();
         long due = now + (navigate ? NAVIGATION_TEST_DELAY_MS : TEST_DELAY_MS);
-        long testWindow = navigate ? NAVIGATION_TEST_DELAY_MS + AttendanceEvidence.OBSERVATION_TIMEOUT_MS : 90_000;
-        if (testOverlapsSchedule(prefs, now, testWindow)) {
+        long testWindow = navigate ? NAVIGATION_TEST_DELAY_MS + AttendanceEvidence.OBSERVATION_TIMEOUT_MS + WeChatImageSender.LIMIT_MS : 90_000;
+        if (AttendanceEvidence.isBusy() || WeChatImageSender.isBusy() || testOverlapsSchedule(prefs, now, testWindow)) {
             prefs.edit().putString(TEST_STATUS, "正式任务接近触发时间，请稍后再测试。").apply();
             return 0;
         }
@@ -265,9 +312,10 @@ final class ScheduleController {
     static synchronized boolean receiveAlarm(Context context, boolean test, long due) {
         SharedPreferences prefs = state(context);
         String dueKey = test ? TEST_DUE : DUE;
-        if (due <= 0 || due != prefs.getLong(dueKey, 0)) return false;
+        if (due <= 0 || due != prefs.getLong(dueKey, 0) || due > System.currentTimeMillis()) return false;
 
-        boolean valid = isTimely(due) && (test || productionAllowed(prefs, WorkdayCalendar.load(context), due));
+        boolean valid = Reliability.deliver(due, prefs.getLong(dueKey, 0), System.currentTimeMillis())
+                && (test || productionAllowed(context, prefs, WorkdayCalendar.load(context), due));
         SharedPreferences.Editor editor = prefs.edit().remove(dueKey);
         if (valid) {
             editor.putLong(pendingKey(test), due)
@@ -278,6 +326,16 @@ final class ScheduleController {
             if (test) editor.remove(TEST_NAVIGATE);
         }
         if (!editor.commit()) return false;
+        if (valid) {
+            if (!test) TaskBook.begin(context, due, false);
+            RunLog.step(context, test, DISPLAY_TIME.format(Instant.ofEpochMilli(due)) + " 闹钟触发。");
+            if (!test) HealthCheck.watchPresentation(context, due);
+        } else {
+            String reason = "任务已过期或非工作日，未启动。";
+            if (!test) TaskBook.failure(context, due, reason);
+            RunLog.step(context, test, reason);
+            if (!test) RunLog.alert(context, reason);
+        }
         if (!test) reschedule(context);
         return valid;
     }
@@ -285,7 +343,7 @@ final class ScheduleController {
     static boolean mayPresent(Context context, boolean test, long due) {
         SharedPreferences prefs = state(context);
         return isTimely(due) && due == prefs.getLong(pendingKey(test), 0)
-                && (test || productionAllowed(prefs, WorkdayCalendar.load(context), due));
+                && (test || productionAllowed(context, prefs, WorkdayCalendar.load(context), due));
     }
 
     static synchronized void presentationFailed(Context context, boolean test, long due, String reason) {
@@ -294,7 +352,12 @@ final class ScheduleController {
         SharedPreferences.Editor editor = prefs.edit().remove(pendingKey(test)).putString(statusKey(test), reason);
         if (test) editor.remove(TEST_NAVIGATE);
         editor.commit();
-        Log.i(TAG, (test ? "test" : "production") + " presentation failed: " + reason);
+        RunLog.step(context, test, reason);
+        if (!test) {
+            HealthCheck.endPresentation(context);
+            TaskBook.failure(context, due, reason);
+            RunLog.alert(context, reason);
+        }
     }
 
     static synchronized boolean claimLaunch(Context context, boolean test, long due, boolean screenWasOn) {
@@ -304,7 +367,12 @@ final class ScheduleController {
         if (test) editor.remove(TEST_NAVIGATE);
         else editor.putLong(claimKey(state(context), due), due);
         String result = wakeOnly ? testResult(screenWasOn) : "正在请求打开钉钉。";
-        return editor.putString(statusKey(test), result).commit();
+        boolean claimed = editor.putString(statusKey(test), result).commit();
+        if (claimed) {
+            if (!test) HealthCheck.endPresentation(context);
+            RunLog.step(context, test, result);
+        }
+        return claimed;
     }
 
     static String testResult(boolean screenWasOn) {
@@ -313,14 +381,15 @@ final class ScheduleController {
 
     static void launchResult(Context context, boolean test, String status) {
         state(context).edit().putString(statusKey(test), status).apply();
-        Log.i(TAG, (test ? "navigation test: " : "production: ") + status);
+        RunLog.step(context, test, status);
     }
 
-    private static boolean productionAllowed(SharedPreferences prefs, WorkdayCalendar calendar, long due) {
+    private static boolean productionAllowed(Context context, SharedPreferences prefs, WorkdayCalendar calendar, long due) {
         if (!prefs.getBoolean(ENABLED, false)) return false;
         String key = claimKey(prefs, due);
         if (key == null) return false;
         LocalDate date = ScheduleTimes.day(due, ZONE);
+        if (Planner.skip(skips(context), date, LAST_MORNING.equals(key))) return false;
         long last = prefs.getLong(key, 0);
         return (last == 0 || date.isAfter(ScheduleTimes.day(last, ZONE))) && calendar.isWorkday(date);
     }
@@ -357,9 +426,24 @@ final class ScheduleController {
         return test ? 12 : 11;
     }
 
+    static void expirePresentation(Context context) {
+        long due = state(context).getLong(PENDING, 0);
+        if (due > 0 && System.currentTimeMillis() - due >= DELIVERY_WINDOW_MS)
+            presentationFailed(context, false, due, "闹钟已触发，未在一分钟内启动。请检查横幅及后台弹窗权限。");
+    }
+
+    static void restorePresentation(Context context) {
+        long due = state(context).getLong(PENDING, 0);
+        if (mayPresent(context, false, due)) {
+            HealthCheck.watchPresentation(context, due);
+            context.sendBroadcast(new Intent(context, AlarmReceiver.class).setAction(HealthCheck.PRESENT)
+                    .putExtra(EXTRA_DUE, due));
+        } else expirePresentation(context);
+    }
+
     private static boolean isTimely(long due) {
         long now = System.currentTimeMillis();
-        return due > 0 && now >= due && now - due < DELIVERY_WINDOW_MS;
+        return Reliability.deliver(due, due, now);
     }
 
     private static boolean isTimelyOrFuture(long due) {

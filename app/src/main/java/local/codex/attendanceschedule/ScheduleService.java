@@ -55,10 +55,12 @@ public final class ScheduleService extends Service {
 
         running = true;
         if (intent == null) {
-            ScheduleController.reschedule(this);
+            ScheduleController.restoreSchedule(this);
+            ScheduleController.restorePresentation(this);
             RefreshJob.ensureScheduled(this);
         }
         AttendanceNavigationService.restoreShareCapture();
+        WeChatImageSender.recover(this);
         Log.i(ScheduleController.TAG, intent == null ? "background service restored" : "background service started");
         return START_STICKY;
     }

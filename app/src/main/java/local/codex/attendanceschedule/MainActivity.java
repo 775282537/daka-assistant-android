@@ -40,6 +40,20 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     private boolean lockSettingsOpen;
     private DetailUi.Page screenshotPage;
     private Dialog sheet;
+    private PlannerUi planner;
+
+    @Override public void tools(String name) {
+        boolean fromSettings = settings != null;
+        planner = new PlannerUi(this, fromSettings ? this::openSettings : this::showHome);
+        planner.open(name);
+    }
+
+    boolean active(PlannerUi page) {
+        return planner == page && !appLocked && !isFinishing() && !isDestroyed();
+    }
+
+    void allowScreenshots() { requestScreenshotAccess(); }
+
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -74,6 +88,8 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
         ScheduleController.reschedule(this);
         ScheduleService.update(this);
         main.post(update);
+        TaskBook.cleanup(this);
+        if (!appLocked) showRequestedLog();
     }
 
     @Override
@@ -86,7 +102,8 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
 
     @Override
     public void onBackPressed() {
-        if (lockSettingsOpen || screenshotPage != null) openSettings();
+        if (planner != null) planner.back.run();
+        else if (lockSettingsOpen || screenshotPage != null) openSettings();
         else if (editor != null || settings != null) showHome();
         else super.onBackPressed();
     }
@@ -124,6 +141,7 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     }
 
     private void showHome() {
+        planner = null;
         home.animate().cancel();
         home.setAlpha(1f);
         appLocked = false;
@@ -142,6 +160,7 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     }
 
     private void openSettings() {
+        planner = null;
         lockSettingsOpen = false;
         screenshotPage = null;
         settings = new ScheduleSettings(this, this::showHome, appLock, this);
@@ -152,12 +171,14 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
     void trackSheet(Dialog dialog) {
         if (sheet != null) sheet.dismiss();
         sheet = dialog;
+        if (appLock.isEnabled()) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         dialog.setOnDismissListener(dismissed -> {
             if (sheet == dialog) sheet = null;
         });
     }
 
     private void showLockScreen() {
+        planner = null;
         if (sheet != null) sheet.dismiss();
         setSecureWindow(true);
         appLocked = true;
@@ -170,8 +191,29 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
 
     private void unlockToHome() {
         showHome();
+        if (showRequestedLog()) return;
         home.setAlpha(.86f);
         home.animate().alpha(1f).setDuration(140).start();
+    }
+
+    private boolean showRequestedLog() {
+        if (RunLog.HEALTH.equals(getIntent().getAction())) {
+            getIntent().setAction(null);
+            tools("health");
+            return true;
+        }
+        if (!RunLog.SHOW.equals(getIntent().getAction())) return false;
+        String task = getIntent().getStringExtra("record");
+        if (Planner.validId(task) && TaskBook.find(this,task) != null) {
+            getIntent().setAction(null);
+            planner = new PlannerUi(this,this::showHome);
+            planner.showTask(task);
+            return true;
+        }
+        getIntent().setAction(null);
+        openSettings();
+        settings.showLog();
+        return true;
     }
 
     private void setSecureWindow(boolean secure) {
@@ -346,11 +388,14 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
         if (ShareCaptureService.isReady()) {
             DetailUi.confirm(this, "微信自动发送已授权",
                     "可以在首页开关自动发送。结束授权后，下次开启需要重新确认系统提示。",
-                    "关闭", "结束授权", () -> stopService(new Intent(this, ShareCaptureService.class)));
+                    "关闭", "结束授权", () -> {
+                        AttendanceEvidence.setAutoSendEnabled(this, false);
+                        stopService(new Intent(this, ShareCaptureService.class));
+                    });
             return;
         }
         DetailUi.confirm(this, "授权微信自动发送",
-                "允许屏幕捕获后，工具会在内存中核对钉钉截图和微信分享界面。手机重启后需要重新授权。",
+                "允许屏幕捕获后，工具会在内存中核对钉钉截图和微信分享界面。配置持久授权后，重启时可自动恢复。",
                 "取消", "继续", () -> requestShareCapture(SHARE_CAPTURE_REQUEST));
     }
 
@@ -399,6 +444,10 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
 
     @Override
     public void sharePreview(boolean formal) {
+        if (WeChatImageSender.isBusy() || AttendanceEvidence.isBusy()) {
+            message("自动任务正在执行，请稍后再分享");
+            return;
+        }
         AttendanceEvidence.openPreview(this, formal);
     }
 
@@ -436,7 +485,8 @@ public final class MainActivity extends Activity implements ScheduleSettings.Act
 
     private void render() {
         if (appLocked || lockSettingsOpen || screenshotPage != null) return;
-        if (settings != null) settings.render();
+        if (planner != null) planner.refresh();
+        else if (settings != null) settings.render();
         else if (editor == null) home.render();
     }
 

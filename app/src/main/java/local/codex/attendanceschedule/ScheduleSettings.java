@@ -10,6 +10,7 @@ import android.widget.TextView;
 
 final class ScheduleSettings {
     interface Actions {
+        void tools(String name);
         void setAppLock(boolean enabled);
         void changeAppPin();
         void syncCalendar();
@@ -52,6 +53,12 @@ final class ScheduleSettings {
         TextView lockHint = DetailUi.text(context, "开启后，进入应用需解锁。", 13, DetailUi.MUTED, false);
         DetailUi.add(page.content, lockHint, 8);
 
+        LinearLayout plans = section("计划与记录", 22);
+        new Setting(plans, "运行状态与微信兼容性", () -> actions.tools("health"));
+        new Setting(plans, "任务日历", () -> actions.tools("calendar"));
+        new Setting(plans, "截图管理", () -> actions.tools("archive"));
+        new Setting(plans, "临时跳过", () -> actions.tools("skip"));
+
         LinearLayout dates = section("班休日历", 22);
         calendar = DetailUi.text(context, "", 14, DetailUi.MUTED, false);
         DetailUi.inset(calendar, 15, 13);
@@ -72,6 +79,7 @@ final class ScheduleSettings {
 
         LinearLayout records = section("运行记录", 22);
         service = new Setting(records, "后台服务", null);
+        new Setting(records, "运行日志 · 最近 30 天", this::showLog);
         new Setting(records, "查看运行与测试记录", this::showRecords);
         proofShare = new Setting(records, "分享本次打卡截图", () -> actions.sharePreview(true));
         resetEvening = new Setting(records, "清除今日下班打开记录", actions::resetEvening);
@@ -103,6 +111,31 @@ final class ScheduleSettings {
         LinearLayout group = DetailUi.card(context);
         DetailUi.add(page.content, group, 9);
         return group;
+    }
+
+    void showLog() {
+        LinearLayout entries = DetailUi.column(context);
+        java.util.TreeMap<java.time.LocalDate, java.io.File> days = RunLog.days(context);
+        if (days.isEmpty()) addRecord(entries, "暂无记录", "下一次预检或任务开始后，这里会显示详细步骤。", 0);
+        for (java.time.LocalDate day : days.descendingKeySet()) {
+            boolean today = day.equals(days.lastKey());
+            TextView heading = DetailUi.heading(context, day + (today ? "   收起" : "   展开"), 16);
+            heading.setTextColor(DetailUi.BLUE);
+            DetailUi.inset(heading, 0, 12);
+            entries.addView(heading);
+            TextView detail = DetailUi.text(context, today ? RunLog.read(days.get(day)) : "", 14, DetailUi.INK, false);
+            detail.setLineSpacing(5, 1.1f);
+            detail.setVisibility(today ? View.VISIBLE : View.GONE);
+            entries.addView(detail);
+            heading.setOnClickListener(view -> {
+                boolean open = detail.getVisibility() != View.VISIBLE;
+                if (open) detail.setText(RunLog.read(days.get(day)));
+                detail.setVisibility(open ? View.VISIBLE : View.GONE);
+                heading.setText(day + (open ? "   收起" : "   展开"));
+            });
+            DetailUi.divider(entries);
+        }
+        DetailUi.sheet(context, "运行日志", entries, null, "完成", () -> {});
     }
 
     private void showRecords() {

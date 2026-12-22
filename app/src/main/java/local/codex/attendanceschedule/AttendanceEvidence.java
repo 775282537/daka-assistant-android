@@ -36,6 +36,10 @@ final class AttendanceEvidence {
     private static final String OBSERVATION = "observation";
     private static final String TEST_UPDATED = "test_updated_at";
     private static final String SCHEDULE_UPDATED = "schedule_updated_at";
+    private static final String STARTED = "capture_started";
+    private static final String READY = "capture_ready";
+    private static final String WINDOW = "capture_window";
+    private static final String BOOT = "capture_boot";
     private static final String AUTO_SEND = "auto_send";
     private static final long WAIT_MS = 6500;
     private static final long RETRY_DELAY_MS = 5000;
@@ -54,14 +58,17 @@ final class AttendanceEvidence {
 
     private static final class Run {
         final boolean test;
+        final String taskId;
         final PowerManager.WakeLock screen;
         boolean pageReady;
         int windowId;
         int attempts;
+        int windowWaits;
 
         @SuppressWarnings("deprecation")
         Run(Context context, boolean test) {
             this.test = test;
+            taskId = TaskBook.current(context,test);
             screen = context.getSystemService(PowerManager.class).newWakeLock(
                     PowerManager.SCREEN_DIM_WAKE_LOCK, "DingTalkSchedule:attendance");
             screen.acquire(OBSERVATION_TIMEOUT_MS);
@@ -82,6 +89,8 @@ final class AttendanceEvidence {
     static void startObservation(Context context, long due, boolean test) {
         Context app = context.getApplicationContext();
         if (run != null) finish(app, run, "已有新的考勤核验任务。", null);
+        WeChatImageSender.supersede(app, test);
+        if (!test) state(app).edit().putLong(STARTED, System.currentTimeMillis()).remove(WINDOW).commit();
         Run current = new Run(app, test);
         run = current;
         String time = TIME_LABEL.format(Instant.ofEpochMilli(due));
@@ -96,9 +105,54 @@ final class AttendanceEvidence {
         if (current == null || current.pageReady) return;
         current.pageReady = true;
         current.windowId = windowId;
+        if (!current.test) state(service).edit().putInt(WINDOW, windowId).putInt(BOOT, boot(service))
+                .putLong(READY, System.currentTimeMillis()).commit();
         update(service, !current.test, "已重新进入钉钉「打卡」页，" + PAGE_SETTLE_SECONDS + " 秒后截图。", null);
         MAIN.postDelayed(() -> captureAttendancePage(service.getApplicationContext(), current),
                 PAGE_SETTLE_SECONDS * 1000L);
+    }
+
+    private static int boot(Context context) {
+        return android.provider.Settings.Global.getInt(context.getContentResolver(),
+                android.provider.Settings.Global.BOOT_COUNT, -1);
+    }
+
+    static void clearCapture(Context context) {
+        state(context).edit().remove(STARTED).remove(WINDOW).remove(BOOT).remove(READY).commit();
+    }
+
+    static void resumeCapture(AttendanceNavigationService service) {
+        if (isBusy() || WeChatImageSender.isBusy()) return;
+        SharedPreferences prefs = state(service);
+        long start = prefs.getLong(STARTED, 0);
+        if (start == 0) return;
+        if (!ScheduleController.isEnabled(service) || ShareCheckpoint.load(service) != null) {
+            clearCapture(service);
+            return;
+        }
+        long now = System.currentTimeMillis();
+        int windowId = prefs.getInt(WINDOW, -1);
+        long ready = prefs.getLong(READY, 0);
+        if (!Reliability.resumeCapture(start, now, ready, windowId, service.foregroundWindow(),
+                prefs.getInt(BOOT, -1), boot(service)) || AttendanceNavigationService.activeAttendancePage(windowId) == null) {
+            clearCapture(service);
+            String reason = "任务中断，无法安全确认原考勤页，已停止截图。";
+            TaskBook.result(service, TaskBook.current(service,false),"ERROR",reason);
+            update(service, true, reason, null);
+            RunLog.alert(service, reason);
+            return;
+        }
+        Run current = new Run(service, false);
+        run = current;
+        current.pageReady = true;
+        current.windowId = windowId;
+        Context app = service.getApplicationContext();
+        RunLog.step(app, false, "已核对同一次开机和原考勤窗口，继续等待截图。");
+        MAIN.postDelayed(() -> {
+            if (run == current) finish(app, current, "恢复截图超时。", null);
+        }, OBSERVATION_TIMEOUT_MS - (now - start));
+        MAIN.postDelayed(() -> captureAttendancePage(app, current),
+                Math.max(0, ready + PAGE_SETTLE_SECONDS * 1000L - now));
     }
 
     static void navigationFailed(Context context, String status) {
@@ -139,7 +193,13 @@ final class AttendanceEvidence {
         }
         AttendanceNavigationService service = AttendanceNavigationService.activeAttendancePage(current.windowId);
         if (service == null) {
-            finish(context, current, "截屏时未确认钉钉「打卡」页在前台。", null);
+            // A transient overlay must never be captured. Only the original window may resume.
+            if (current.windowWaits < 6) {
+                if (current.windowWaits++ == 0) RunLog.step(context, current.test, "截图前暂时看不到原打卡页，等待原窗口恢复。");
+                MAIN.postDelayed(() -> captureAttendancePage(context, current), 1000);
+            } else {
+                finish(context, current, "截屏时未确认钉钉「打卡」页在前台。", null);
+            }
         }
         return service;
     }
@@ -147,6 +207,11 @@ final class AttendanceEvidence {
     private static void saveAttendanceScreenshot(Context context, Run current) {
         AttendanceNavigationService service = serviceForCapture(context, current);
         if (service == null) return;
+        // A crash after requesting a system screenshot must never reissue that request.
+        if (!current.test && !state(context).edit().remove(WINDOW).commit()) {
+            finish(context, current, "无法记录截图进度，任务已停止。", null);
+            return;
+        }
         capture(service, DINGTALK, (image, error, retryable) -> {
             if (run != current) return;
             if (image == null) {
@@ -161,11 +226,9 @@ final class AttendanceEvidence {
             }
             if (!isAutoSendEnabled(service)) {
                 finish(service, current, "已保存钉钉原始截图。微信自动发送已关闭。", image);
-            } else if (!ShareCaptureService.isReady()) {
-                finish(service, current, "已保存钉钉原始截图。微信自动发送待授权。", image);
             } else {
-                finish(service, current, "已取得钉钉原始截图，正在打开微信分享。", image);
-                if (openPreview(service, !current.test)) WeChatImageSender.start(service, image, !current.test);
+                finish(service, current, "已取得钉钉原始截图，正在准备微信分享。", image);
+                WeChatImageSender.start(service, image, !current.test, current.windowId);
             }
         });
     }
@@ -211,8 +274,12 @@ final class AttendanceEvidence {
     private static void finish(Context context, Run current, String status, Uri image) {
         if (run != current) return;
         run = null;
+        if (!current.test) clearCapture(context);
         if (current.screen.isHeld()) current.screen.release();
+        if (image == null) TaskBook.result(context,current.taskId,"ERROR",status);
+        else TaskBook.captured(context,current.taskId,image,isAutoSendEnabled(context),status);
         update(context, !current.test, status, image);
+        if (image == null && !current.test && ScheduleController.isEnabled(context)) RunLog.alert(context, status);
     }
 
     static void testCapture(AccessibilityService service) {
@@ -287,6 +354,10 @@ final class AttendanceEvidence {
         }, 400);
     }
 
+    static boolean isCurrent(Context context, Uri uri, boolean proof) {
+        return uri.toString().equals(state(context).getString(imageKey(proof), ""));
+    }
+
     static boolean openPreview(Context context, boolean proof) {
         String image = state(context).getString(imageKey(proof), "");
         if (image.isEmpty() || !canRead(context)) return false;
@@ -318,6 +389,11 @@ final class AttendanceEvidence {
     }
 
     static void shareStatus(Context context, boolean proof, Uri original, String status) {
+        shareStatus(context,proof,original,status,"ERROR");
+    }
+
+    static void shareStatus(Context context, boolean proof, Uri original, String status, String outcome) {
+        TaskBook.shareResult(context,proof,original,outcome,status);
         update(context, proof, status, original);
     }
 
@@ -326,7 +402,8 @@ final class AttendanceEvidence {
     }
 
     static void setAutoSendEnabled(Context context, boolean enabled) {
-        state(context).edit().putBoolean(AUTO_SEND, enabled).apply();
+        state(context).edit().putBoolean(AUTO_SEND, enabled).commit();
+        if (!enabled) WeChatImageSender.cancel(context);
     }
 
     static boolean hasImage(Context context, boolean proof) {
@@ -354,7 +431,8 @@ final class AttendanceEvidence {
     private static void update(Context context, boolean proof, String status, Uri image) {
         state(context).edit().putString(proof ? OBSERVATION : STATUS, status)
                 .putLong(proof ? SCHEDULE_UPDATED : TEST_UPDATED, System.currentTimeMillis())
-                .putString(imageKey(proof), image == null ? "" : image.toString()).apply();
+                .putString(imageKey(proof), image == null ? "" : image.toString()).commit();
+        RunLog.step(context, !proof, status);
         Log.i(ScheduleController.TAG, (proof ? "考勤截图 " : "截图测试 ") + status);
     }
 

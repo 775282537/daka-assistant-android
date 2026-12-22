@@ -49,16 +49,17 @@ final class ScheduleHome extends ScrollView {
     private final TextView shareState;
     private final Switch shareSwitch;
     private final TextView shareResult;
+    private final TextView health, healthHint, skipHint;
     private boolean renderingSwitches;
 
-    ScheduleHome(Context context, Runnable settings, Runnable toggle, Runnable editTimes,
+    ScheduleHome(MainActivity context, Runnable settings, Runnable toggle, Runnable editTimes,
                  Consumer<Boolean> toggleShare) {
         super(context);
         setBackgroundColor(BACKGROUND);
         setFillViewport(true);
         setClipToPadding(false);
         LinearLayout body = column();
-        body.setPadding(dp(14), dp(21), dp(14), dp(36));
+        body.setPadding(dp(14), dp(12), dp(14), dp(24));
         addView(body, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT));
 
         LinearLayout top = row();
@@ -79,9 +80,9 @@ final class ScheduleHome extends ScrollView {
         top.addView(gear, new LinearLayout.LayoutParams(dp(48), dp(48)));
 
         LinearLayout hero = column();
-        hero.setPadding(dp(18), dp(16), dp(13), dp(22));
+        hero.setPadding(dp(18), dp(12), dp(13), dp(15));
         hero.setBackground(shape(BLUE, 17, 0));
-        place(body, hero, 15);
+        place(body, hero, 10);
         LinearLayout heroHeader = row();
         hero.addView(heroHeader);
         TextView nextHeading = label("下次打开钉钉", 17, Color.WHITE, true);
@@ -96,16 +97,38 @@ final class ScheduleHome extends ScrollView {
         });
         addSpaced(heroHeader, scheduleSwitch, 7);
 
-        nextTime = label("", 63, Color.WHITE, true);
+        nextTime = label("", 55, Color.WHITE, true);
         nextTime.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
         nextTime.setFontFeatureSettings("tnum");
         place(hero, nextTime, 7);
         nextDetail = label("", 15, HERO_DETAIL, false);
         place(hero, nextDetail, 7);
 
+        LinearLayout status = row();
+        status.setPadding(dp(14),dp(12),dp(12),dp(12));
+        status.setBackground(DetailUi.ripple(context,Color.WHITE,15,LINE));
+        status.setOnClickListener(v -> context.tools("health"));
+        LinearLayout info = column();
+        status.addView(info,weight());
+        health = label("",16,GREEN,true);
+        info.addView(health);
+        healthHint = label("",12,MUTED,false);
+        place(info,healthHint,5);
+        addSpaced(status,label("检查详情  ›",14,BLUE,true),8);
+        place(body,status,12);
+
+        LinearLayout shortcuts = row();
+        DetailUi.equal(shortcuts, shortcut("任务日历",() -> context.tools("calendar")),0);
+        DetailUi.equal(shortcuts, shortcut("截图管理",() -> context.tools("archive")),7);
+        DetailUi.equal(shortcuts, shortcut("临时跳过",() -> context.tools("skip")),7);
+        place(body,shortcuts,10);
+        skipHint = label("",13,DeviceStatus.AMBER,true);
+        skipHint.setOnClickListener(v -> context.tools("skip"));
+        place(body,skipHint,8);
+
         LinearLayout scheduleHeading = row();
         scheduleHeading.setPadding(dp(5), 0, 0, 0);
-        place(body, scheduleHeading, 23);
+        place(body, scheduleHeading, 11);
         TextView scheduleTitle = label("打卡时间", 23, INK, true);
         scheduleTitle.setAccessibilityHeading(true);
         scheduleHeading.addView(scheduleTitle, weight());
@@ -130,7 +153,7 @@ final class ScheduleHome extends ScrollView {
         LinearLayout wechat = column();
         wechat.setPadding(dp(16), dp(16), dp(16), dp(15));
         wechat.setBackground(shape(Color.WHITE, 15, LINE));
-        place(body, wechat, 23);
+        place(body, wechat, 14);
         LinearLayout shareHeader = row();
         wechat.addView(shareHeader);
         TextView shareTitle = label("微信截图", 21, INK, true);
@@ -151,6 +174,15 @@ final class ScheduleHome extends ScrollView {
         place(wechat, label("微信 2 · 我自己的微信", 16, INK, false), 13);
         shareResult = label("", 14, MUTED, false);
         place(wechat, shareResult, 7);
+    }
+
+    private TextView shortcut(String title,Runnable click) {
+        TextView view = label(title,14,BLUE,true);
+        view.setMinHeight(dp(46));
+        view.setGravity(Gravity.CENTER);
+        view.setBackground(DetailUi.ripple(getContext(),0xffe9efff,12,0));
+        view.setOnClickListener(v -> click.run());
+        return view;
     }
 
     static Switch createSwitch(Context context, String description) {
@@ -208,6 +240,17 @@ final class ScheduleHome extends ScrollView {
         set(shareState, autoSend ? (authorized ? "已开启" : "待授权") : "已关闭");
         shareState.setTextColor(autoSend && authorized ? GREEN : MUTED);
         set(shareResult, AttendanceEvidence.recentSummary(context));
+        DeviceStatus status = new DeviceStatus(context);
+        set(health, "●  " + status.label());
+        health.setTextColor(status.color());
+        set(healthHint,!enabled ? "开启定时后将自动巡检" : !status.issues.isEmpty() ? status.issues.get(0)
+                : status.checked <= 0 ? "后台服务、权限和定时计划正常"
+                : "最近巡检  " + DateTimeFormatter.ofPattern("M月d日 HH:mm").withZone(ScheduleController.ZONE)
+                    .format(Instant.ofEpochMilli(status.checked)));
+        java.util.Map.Entry<String,Integer> skip = ScheduleController.skips(context)
+                .ceilingEntry(LocalDate.now(ScheduleController.ZONE).toString());
+        skipHint.setVisibility(skip == null ? GONE : VISIBLE);
+        if (skip != null) set(skipHint,"  已跳过  " + skip.getKey() + "  " + PlannerUi.slot(skip.getValue()) + "  ›");
     }
 
     private final class TimeCell {
