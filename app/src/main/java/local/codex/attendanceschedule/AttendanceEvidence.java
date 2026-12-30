@@ -61,6 +61,8 @@ final class AttendanceEvidence {
         final String taskId;
         final PowerManager.WakeLock screen;
         boolean pageReady;
+        boolean requested;
+        int monitorVersion;
         int windowId;
         int attempts;
         int windowWaits;
@@ -79,6 +81,27 @@ final class AttendanceEvidence {
 
     static boolean isBusy() {
         return run != null || capturing;
+    }
+
+    static boolean monitoring() {
+        return run != null && run.pageReady && !run.requested;
+    }
+
+    private static void watchPopups(Context app, Run current) {
+        int version = ++current.monitorVersion;
+        MAIN.postDelayed(() -> {
+            if (run != current || !monitoring() || current.monitorVersion != version) return;
+            if (!current.test && !ScheduleController.isEnabled(app)) return;
+            AttendanceNavigationService service = AttendanceNavigationService.current();
+            if (service != null) {
+                String error = service.monitorPopup(current.windowId,current.test);
+                if (error != null) {
+                    finish(app,current,error,null);
+                    return;
+                }
+            }
+            watchPopups(app,current);
+        },750);
     }
 
     static boolean canRead(Context context) {
@@ -105,6 +128,7 @@ final class AttendanceEvidence {
         if (current == null || current.pageReady) return;
         current.pageReady = true;
         current.windowId = windowId;
+        watchPopups(service.getApplicationContext(),current);
         if (!current.test) state(service).edit().putInt(WINDOW, windowId).putInt(BOOT, boot(service))
                 .putLong(READY, System.currentTimeMillis()).commit();
         update(service, !current.test, "已重新进入钉钉「打卡」页，" + PAGE_SETTLE_SECONDS + " 秒后截图。", null);
@@ -147,6 +171,8 @@ final class AttendanceEvidence {
         current.pageReady = true;
         current.windowId = windowId;
         Context app = service.getApplicationContext();
+        service.resetPopups();
+        watchPopups(app,current);
         RunLog.step(app, false, "已核对同一次开机和原考勤窗口，继续等待截图。");
         MAIN.postDelayed(() -> {
             if (run == current) finish(app, current, "恢复截图超时。", null);
@@ -212,6 +238,7 @@ final class AttendanceEvidence {
             finish(context, current, "无法记录截图进度，任务已停止。", null);
             return;
         }
+        current.requested = true;
         capture(service, DINGTALK, (image, error, retryable) -> {
             if (run != current) return;
             if (image == null) {
@@ -220,6 +247,10 @@ final class AttendanceEvidence {
                 return;
             }
             String imageError = checkScreenshot(service, image);
+            if (service.popupOnOriginalWindow(current.windowId)) {
+                retryCapture(context,current,"截图时检测到弹窗遮挡，已拒绝分享该图。");
+                return;
+            }
             if (imageError != null) {
                 retryCapture(context, current, imageError);
                 return;
@@ -266,6 +297,10 @@ final class AttendanceEvidence {
         if (current.attempts >= MAX_ATTEMPTS) {
             finish(context, current, "已重试两次。" + reason + "本次截图发送已停止。", null);
             return;
+        }
+        if (current.requested) {
+            current.requested = false;
+            watchPopups(context,current);
         }
         update(context, !current.test, reason + "5 秒后重试（第 " + current.attempts + " 次）。", null);
         MAIN.postDelayed(() -> captureAttendancePage(context, current), RETRY_DELAY_MS);

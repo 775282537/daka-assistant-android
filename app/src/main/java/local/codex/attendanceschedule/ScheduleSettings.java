@@ -80,6 +80,7 @@ final class ScheduleSettings {
         LinearLayout records = section("运行记录", 22);
         service = new Setting(records, "后台服务", null);
         new Setting(records, "运行日志 · 最近 30 天", this::showLog);
+        new Setting(records, "弹窗诊断 · 最近 3 张", () -> PopupHistory.show(context));
         new Setting(records, "查看运行与测试记录", this::showRecords);
         proofShare = new Setting(records, "分享本次打卡截图", () -> actions.sharePreview(true));
         resetEvening = new Setting(records, "清除今日下班打开记录", actions::resetEvening);

@@ -52,6 +52,11 @@ public final class AttendanceNavigationService extends AccessibilityService {
     private long lastForeground;
     private boolean testSession;
     private int dialogWindow = -1;
+    private int nativeDialog = -1;
+    private PopupRules.Guard popups = new PopupRules.Guard();
+    private long blockedSince;
+    private boolean photoPending, photoSaved;
+    private String iconMatch;
     private long returnGraceUntil;
     private boolean sawDialog;
     private WorkbenchRoute route;
@@ -91,6 +96,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
     static boolean begin(Context context, boolean test) {
         if (connected == null || !isEnabled(context)) return false;
         connected.clear();
+        connected.resetPopups();
         connected.testSession = test;
         connected.reload = new AttendancePageReload();
         ResolveInfo launcher = context.getPackageManager().resolveActivity(
@@ -140,6 +146,13 @@ public final class AttendanceNavigationService extends AccessibilityService {
 
     @Override
     public void onAccessibilityEvent(AccessibilityEvent event) {
+        if ((deadline != 0 || AttendanceEvidence.monitoring()) && event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                && TextUtils.equals(event.getPackageName(), PACKAGE)) {
+            String cls = String.valueOf(event.getClassName());
+            if (cls.endsWith("Dialog") || cls.endsWith("DialogActivity") || cls.endsWith("PopupWindow")) {
+                nativeDialog = event.getWindowId();
+            } else if (cls.endsWith("Activity") && nativeDialog == event.getWindowId()) nativeDialog = -1;
+        }
         if (event.getEventType() == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
                 && TextUtils.equals(event.getPackageName(), "com.tencent.mm")) {
             WeChatImageSender.windowChanged(String.valueOf(event.getClassName()));
@@ -204,7 +217,8 @@ public final class AttendanceNavigationService extends AccessibilityService {
         if (deadline == 0) return;
         long now = SystemClock.elapsedRealtime();
         if (now >= deadline) {
-            if (oldPage != null || reload.waitingForClose()) end("未确认旧考勤页已退出，本次没有截图。");
+            if (blockedSince != 0) end("钉钉弹窗仍在遮挡，未确认安全关闭，已停止截图。");
+            else if (oldPage != null || reload.waitingForClose()) end("未确认旧考勤页已退出，本次没有截图。");
             else if (rootMissingSince != 0) end("无法读取前台窗口，未能确认新考勤页。");
             else if (sawDialog) end("导航期间出现钉钉网页弹窗，未确认新考勤页，本次没有截图。");
             else if (loggedHome) end("已到钉钉首页，未确认进入新考勤页，本次没有截图。");
@@ -221,6 +235,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
         try {
             if (root != null) rootMissingSince = 0;
             if (root == null) {
+                popups.reset();
                 if (rootMissingSince == 0) rootMissingSince = now;
                 if (oldPage != null) oldPage.poll(now, -1, false);
                 route.stable(-1, -1);
@@ -242,6 +257,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
                     root.getWindowId(), root.getPackageName(), getPackageName(), launcherPackage)) {
                 delay = requestHome(false, "旧考勤页已退回桌面或小助手");
             } else {
+                popups.reset();
                 reload.resetStall();
                 route.stable(-1, -1);
                 if (oldPage != null) oldPage.poll(now, -1, false);
@@ -257,12 +273,146 @@ public final class AttendanceNavigationService extends AccessibilityService {
         if (deadline != 0) main.postDelayed(poll, delay);
     }
 
+    void resetPopups() {
+        popups = new PopupRules.Guard();
+        nativeDialog = -1;
+        blockedSince = 0;
+        photoPending = photoSaved = false;
+        iconMatch = null;
+    }
+
+    // While waiting for the scheduled screenshot, only dismiss overlays. Never navigate
+    // to another page or change the window that was accepted by the workbench route.
+    boolean popupOnOriginalWindow(int original) {
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) return false;
+        try {
+            if (!TextUtils.equals(PACKAGE,root.getPackageName())) return false;
+            try (Screen screen = new Screen(root)) {
+                return screen.obstructed() || screen.windowId != original;
+            }
+        } finally { root.recycle(); }
+    }
+
+    String monitorPopup(int original, boolean test) {
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) { popups.reset(); return null; }
+        try {
+            if (!TextUtils.equals(PACKAGE,root.getPackageName()) || !focusedApplication(root.getWindowId())) {
+                popups.reset();
+                return null;
+            }
+            try (Screen screen = new Screen(root)) {
+                if (screen.blocker != null) return screen.blocker;
+                if (original == screen.windowId || screen.popup.rules.dialog || screen.popup.rules.update
+                        || screen.popup.rules.promotion()) handlePopup(screen,test);
+            }
+        } finally { root.recycle(); }
+        return null;
+    }
+
+    private boolean handlePopup(Screen screen, boolean test) {
+        long now = SystemClock.elapsedRealtime();
+        PopupControls controls = screen.popup;
+        PopupRules rules = controls.rules;
+        if (!rules.blocks()) {
+            popups.reset();
+            iconMatch = null;
+            if (blockedSince != 0) {
+                RunLog.step(this,test,"弹窗已消失，重新核对钉钉页面。");
+                blockedSince = 0;
+                if (deadline != 0) {
+                    reload.resetStall();
+                    nextAction = now + 500;
+                    retryLinkAt = now + 10000;
+                    retriedLink = false;
+                    workbenchAttempts = 0;
+                }
+                return true;
+            }
+            return popups.settling(now);
+        }
+        if (blockedSince == 0) {
+            blockedSince = now;
+            RunLog.step(this,test,rules.update ? "检测到升级提示，查找稍后升级按钮。" :
+                    rules.promotion() ? "检测到推广或开屏提示，核对关闭按钮。" : "发现钉钉弹窗，等待安全关闭。");
+        }
+        if (!focusedApplication(screen.windowId) || popups.settling(now)) {
+            popups.reset();
+            return true;
+        }
+        String key = controls.key();
+        boolean ready = popups.ready(key,now);
+        if (!photoPending && ready && !controls.visual()) {
+            dismiss(screen,test,key);
+        } else if (!photoPending && key != null && controls.visual() && now - blockedSince < 4000) {
+            getPopupFrame(screen,test,key,ready);
+        } else if (now - blockedSince >= (rules.splash ? 7000 : 4000)) diagnose(screen,test);
+        return true;
+    }
+
+    private void dismiss(Screen screen, boolean test, String key) {
+        if (!focusedApplication(screen.windowId) || (!test && !ScheduleController.isEnabled(this))) return;
+        popups.issued(key,SystemClock.elapsedRealtime());
+        boolean clicked = screen.popup.click();
+        RunLog.step(this,test, clicked ? "已请求关闭钉钉弹窗，等待确认。" : "关闭按钮已变化或不可用，未重复点击。");
+    }
+
+    private void diagnose(Screen screen, boolean test) {
+        if (!photoSaved && !photoPending && !screen.popup.privateContent && !screen.popup.rules.sensitive
+                && focusedApplication(screen.windowId)) getPopupFrame(screen,test,null,false);
+    }
+
+    private void getPopupFrame(Screen before, boolean test, String icon, boolean ready) {
+        if (!AttendanceEvidence.isAutoSendEnabled(this) || !ShareCaptureService.isReady()) return;
+        final int window = before.windowId;
+        final boolean overlay = before.popup.rules.blocks();
+        final PopupRules.Guard session = popups;
+        photoPending = true;
+        ShareCaptureService.capture(frame -> {
+            try {
+                if (popups != session) return;
+                photoPending = false;
+                if (frame == null || connected != this || !AttendanceEvidence.isAutoSendEnabled(this)
+                        || (!test && !ScheduleController.isEnabled(this))
+                        || !(deadline > SystemClock.elapsedRealtime() || AttendanceEvidence.monitoring())
+                        || !focusedApplication(window)) return;
+                AccessibilityNodeInfo root = activeRoot();
+                if (root == null) return;
+                try {
+                    if (root.getWindowId() != window || !TextUtils.equals(PACKAGE,root.getPackageName())) return;
+                    try (Screen current = new Screen(root)) {
+                        PopupControls c = current.popup;
+                        if (current.blocker != null || c.privateContent || c.rules.sensitive
+                                || c.rules.blocks() != overlay) return;
+                        if (icon != null) {
+                            boolean match = icon.equals(c.key()) && c.visual() && c.matches(frame);
+                            if (match && ready && icon.equals(iconMatch)) dismiss(current,test,icon);
+                            iconMatch = match ? icon : null;
+                        } else if (overlay || current.onWorkbench()) {
+                            photoSaved = true;
+                            PopupHistory.save(this,frame,test);
+                        }
+                    }
+                } finally { root.recycle(); }
+            } finally { if (frame != null) frame.recycle(); }
+        });
+    }
+
     private long navigate(Screen screen) {
         if (screen.blocker != null) {
             end(screen.blocker);
             return POLL_MS;
         }
         long now = SystemClock.elapsedRealtime();
+        if (handlePopup(screen,testSession)) {
+            route.stable(-1,-1);
+            if (screen.windowId == dialogWindow && blockedSince > 0 && now - blockedSince >= 4000
+                    && !popups.settling(now) && reload.needsHome(screen.windowId,now,true)) {
+                return requestHome(reload.recoveries() == 1,"钉钉网页弹窗仍在遮挡");
+            }
+            return POLL_MS;
+        }
         boolean dialog = screen.windowId == dialogWindow;
         boolean attendance = !dialog && (screen.hasAttendanceTabs() || screen.confirmedAttendancePage());
         boolean mainPage = !dialog && screen.isHome();
@@ -305,6 +455,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
         }
 
         if (!mainPage || now < nextAction || sampling) return POLL_MS;
+        if (retriedLink && deadline - now < 3500 && screen.onWorkbench()) diagnose(screen,testSession);
         if (!loggedHome) {
             loggedHome = true;
             RunLog.step(this, testSession, "已确认钉钉首页，正在检查工作台入口。");
@@ -405,7 +556,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
         try {
             if (root.getWindowId() != window || !TextUtils.equals(PACKAGE, root.getPackageName())) return;
             try (Screen current = new Screen(root)) {
-                if (!current.onWorkbench() || current.blocker != null
+                if (!current.onWorkbench() || current.obstructed() || popups.settling(SystemClock.elapsedRealtime())
                         || !current.window.contains(target % 1080, target / 1080)) return;
                 Path tap = new Path();
                 tap.moveTo(target % 1080, target / 1080);
@@ -477,7 +628,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
                     || windowId == dialogWindow) return "窗口已变化，未操作。";
             try (Screen page = new Screen(root)) {
                 boolean attendance = page.confirmedAttendancePage() || (!captured && page.hasAttendanceTabs());
-                if (page.blocker != null || !focusedApplication(windowId) || !attendance) {
+                if (page.obstructed() || !focusedApplication(windowId) || !attendance) {
                     return "未确认原窗口仍是前台考勤页，未操作。";
                 }
                 if (page.clickAttendanceClose()) return "已请求关闭，等待确认退出。";
@@ -506,7 +657,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
                 return AttendancePageReload.Exit.Action.STOP;
             }
             try (Screen page = new Screen(root)) {
-                if (page.blocker != null) return AttendancePageReload.Exit.Action.STOP;
+                if (page.obstructed()) return AttendancePageReload.Exit.Action.STOP;
                 boolean focused = focusedApplication(page.windowId);
                 int verified = focused && page.confirmedAttendancePage() ? page.windowId : -1;
                 AttendancePageReload.Exit.Action action = exit.poll(now, verified, focused && page.isHome());
@@ -528,7 +679,8 @@ public final class AttendanceNavigationService extends AccessibilityService {
         try {
             if (root.getWindowId() != windowId || !TextUtils.equals(PACKAGE, root.getPackageName())) return false;
             try (Screen screen = new Screen(root)) {
-                return screen.blocker == null && screen.confirmedAttendancePage();
+                return !screen.obstructed() && !popups.settling(SystemClock.elapsedRealtime())
+                        && screen.confirmedAttendancePage();
             }
         } finally {
             root.recycle();
@@ -568,7 +720,9 @@ public final class AttendanceNavigationService extends AccessibilityService {
         return label == null ? "" : label.toString().trim();
     }
 
-    private static final class Screen implements AutoCloseable {
+    private final class Screen implements AutoCloseable {
+        final PopupControls popup = new PopupControls();
+        boolean obstructed() { return blocker != null || popup.rules.blocks(); }
         final Rect window = new Rect();
         final Set<String> otherTabs = new HashSet<>();
         final Set<String> attendanceTabs = new HashSet<>();
@@ -621,6 +775,10 @@ public final class AttendanceNavigationService extends AccessibilityService {
                         if (child != null) nodes.add(child);
                     }
                 }
+                popup.collect(nodes,window,getResources().getDisplayMetrics().heightPixels,
+                        windowId == dialogWindow || windowId == nativeDialog, isHome() || hasAttendanceTabs());
+                if (popup.rules.mandatory) blocker = "钉钉要求升级，请手动处理。";
+                if (popup.rules.sensitive && popup.rules.blocks()) blocker = "钉钉需要验证或授权，请手动处理。";
             } finally {
                 for (int i = 1; i < nodes.size(); i++) nodes.get(i).recycle();
             }
@@ -634,8 +792,6 @@ public final class AttendanceNavigationService extends AccessibilityService {
             } else if (hasLabel(node, "授权登录") || hasLabel(node, "同意授权") || hasLabel(node, "确认授权")
                     || hasLabel(node, "安全验证") || hasLabel(node, "身份验证")) {
                 blocker = "钉钉需要手动验证或授权，已停止导航。";
-            } else if (hasLabel(node, "立即升级") || hasLabel(node, "立即更新") || hasLabel(node, "发现新版本")) {
-                blocker = "检测到钉钉更新提示，请手动处理。";
             } else if (hasLabel(node, "网络连接失败") || hasLabel(node, "网络异常") || hasLabel(node, "网络连接不可用")) {
                 blocker = "钉钉提示网络异常，未确认考勤页。";
             }
@@ -713,6 +869,7 @@ public final class AttendanceNavigationService extends AccessibilityService {
 
         @Override
         public void close() {
+            popup.close();
             if (closeButton != null) closeButton.recycle();
             if (backButton != null) backButton.recycle();
             workbenchTabs.close();
